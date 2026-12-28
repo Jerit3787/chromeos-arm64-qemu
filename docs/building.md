@@ -1,5 +1,7 @@
 # Building
 
+This describes the newer setup (QEMU 11.2.0, kernel 6.6). What differs for the older one is at the end.
+
 These are the settings used for the tested build, taken from its build files. The whole sequence has not been
 repeated from scratch on a clean machine.
 
@@ -7,14 +9,14 @@ repeated from scratch on a clean machine.
 
 | Component | Source | Commit |
 |---|---|---|
-| virglrenderer 1.3 | [Jerit3787/virglrenderer](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-msaa), branch `metal-es30-msaa` | based on `dd0652b` |
+| virglrenderer 1.3 | [Jerit3787/virglrenderer](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-split-yuv), branch `metal-es30-split-yuv` | based on `dd0652b` |
 | ANGLE (Metal) | [utmapp/WebKit](https://github.com/utmapp/WebKit), `Source/ThirdParty/ANGLE` | `ed78ab6e1a` |
 | MoltenVK | [utmapp/MoltenVK](https://github.com/utmapp/MoltenVK) | `b5680e3` |
 | libepoxy | [utmapp/libepoxy](https://github.com/utmapp/libepoxy) | `bf98587` |
-| Vulkan-Loader | [osy/Vulkan-Loader](https://github.com/osy/Vulkan-Loader) | `6df8690` |
+| Vulkan-Loader | [KhronosGroup/Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) | `vulkan-sdk-1.4.370.0` |
 
-Everything goes in one prefix. The scripts expect `/private/tmp/gpu-build/prefix`; set `GPU_PREFIX` to use another.
-macOS can clear `/private/tmp`, so choose another place or keep a copy. The binaries have the prefix path built in.
+Install everything in one prefix first; `$PREFIX` below. Don't strip the Vulkan loader with Homebrew binutils' `strip`: it breaks
+the file.
 
 virglrenderer:
 
@@ -28,8 +30,8 @@ libraries.
 
 ## QEMU
 
-Source: [Jerit3787/qemu](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.1.3), branch `utm-cocoa-egl-11.1.3`, or
-upstream 11.1.3 plus the patch.
+Source: [Jerit3787/qemu](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), branch `utm-cocoa-egl-11.2.0`, or
+upstream 11.2.0 plus the three patches.
 
 ```bash
 mkdir build && cd build
@@ -44,7 +46,83 @@ Use Apple's `ar` and `ranlib`: Homebrew's produced a corrupt binary.
 
 The gtk, SDL, spice and Windows parts of the patch have not been built.
 
+## The folder `work/rauru-vm`
+
+`start-rauru.sh` takes QEMU and its libraries from one folder, so nothing depends on where they were built:
+
+```
+bin/qemu-system-aarch64
+lib/        libEGL.dylib libGLESv2.dylib libepoxy.0.dylib libvirglrenderer.1.dylib libvulkan.1.dylib
+Frameworks/ EGL.framework GLESv2.framework
+libexec/virgl_render_server
+moltenvk/   libMoltenVK.dylib icd.json      (not in lib/: DYLD_LIBRARY_PATH would win over icd.json)
+share/qemu/ QEMU's data files
+```
+
+Copy the files there, point their library paths at `@loader_path/../lib` with `install_name_tool`, and sign them again with
+`codesign -s -`; QEMU needs its `com.apple.security.hypervisor` entitlement. `icd.json` names `./libMoltenVK.dylib`. Homebrew's
+libraries are still used from Homebrew.
+
+## TPM
+
+```bash
+brew install swtpm openssl@3
+make -C tpm        # make -C tpm test runs its tests
+```
+
+The TPM's state is kept in `IMAGE.tpm/`. Copy or delete it together with the image: without it, the accounts in the image can't be opened.
+
 ## Guest kernel
+
+Source: ChromiumOS `third_party/kernel`, branch `release-R158-16868.B-chromeos-6.6`, commit `a904fa39a73f`.
+
+```bash
+for p in linux-6.6-*.patch; do patch -p1 < "$p"; done
+cp config-6.6-rauru .config
+make ARCH=arm64 LLVM=1 olddefconfig
+make ARCH=arm64 LLVM=1 -j"$(nproc)" Image modules
+```
+
+`KERNEL` is the raw `Image`. The config starts from ChromiumOS's `chromiumos-arm64-generic` and adds what a VM needs, large pages, a TPM and the
+hardware clock; drivers for MediaTek, Qualcomm and Rockchip chips are off. It was built with Debian's clang 19.
+
+The kernel command line needs `kvm.allow_unsafe_mappings=1`, which `start-rauru.sh` passes. Without it Android stops as soon as it uses GPU
+memory.
+
+Install the modules in the guest's `/lib/modules` and run **ChromeOS's own** `depmod`. Debian's wrote an empty
+`modules.dep` for `.ko.gz` files, and the guest then had no network.
+
+## Guest programs
+
+These were built in an Ubuntu 24.04 arm64 chroot.
+
+```bash
+make -C guest/mac-video libvda.so mac-videod LIBDBUS=/path/to/libdbus-1.so.3
+make -C guest/android-memory
+```
+
+The Venus driver, from Mesa 25.2.8 with `mesa-25.2.8-venus-moltenvk.patch`:
+
+```bash
+meson setup bld -Dbuildtype=release -Dvulkan-drivers=virtio -Dgallium-drivers= -Dplatforms=x11,wayland \
+  -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+  -Dllvm=disabled -Dvideo-codecs=
+ninja -C bld src/virtio/vulkan/libvulkan_virtio.so
+```
+
+minigbm is patched as a binary, taken from your own image. The script stops if it doesn't find the code it knows (R158):
+
+```bash
+python3 guest/minigbm/patch.py libminigbm.so.1.0.0 patched.so
+```
+
+# The older setup
+
+QEMU: branch [`utm-cocoa-egl-11.1.3`](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.1.3), or upstream 11.1.3 plus the patch; same options.
+virglrenderer: branch [`metal-es30-msaa`](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-msaa). `run-vm-gpu.sh` expects the prefix
+`/private/tmp/gpu-build/prefix`; set `GPU_PREFIX` to use another. macOS can clear `/private/tmp`, so choose another place or keep a copy.
+
+## Kernel 5.15
 
 Source: ChromiumOS `third_party/kernel`, 5.15 branch, commit `d8271724728f` (5.15.213, the R158 kernel).
 

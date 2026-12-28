@@ -1,0 +1,30 @@
+KVM: arm64: only use block mappings for contiguous PFNMAP memory
+
+For a VM_PFNMAP mapping KVM picks the stage 2 block size from the address and
+vm_pgoff alone, and maps the whole block from the first page's physical address.
+udmabuf and GEM shmem buffers are VM_PFNMAP too, but their pages are scattered.
+If such a buffer has a 2 MiB aligned address, the guest gets 2 MiB of whatever
+follows the first page: it sees wrong contents and can write to memory that
+isn't its own.
+
+Only do it for VM_IO mappings, which remap_pfn_range() makes. 5.15 has the same
+code; there GEM shmem buffers are affected.
+
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1339,6 +1339,15 @@
+ 	if (!(vma->vm_flags & VM_PFNMAP))
+ 		return PAGE_SHIFT;
+ 
++	/*
++	 * The address check below is only right for memory that is physically
++	 * contiguous. remap_pfn_range() makes such mappings and sets VM_IO.
++	 * Buffers in RAM that fault in page by page (udmabuf, GEM shmem) don't
++	 * have VM_IO, and their pages can be anywhere.
++	 */
++	if (!(vma->vm_flags & VM_IO))
++		return PAGE_SHIFT;
++
+ 	VM_BUG_ON(is_vm_hugetlb_page(vma));
+ 
+ 	pa = (vma->vm_pgoff << PAGE_SHIFT) + (hva - vma->vm_start);

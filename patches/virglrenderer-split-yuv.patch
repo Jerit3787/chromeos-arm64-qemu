@@ -1,0 +1,551 @@
+diff --git a/src/virgl_hw.h b/src/virgl_hw.h
+index 078da7d..9607250 100644
+--- a/src/virgl_hw.h
++++ b/src/virgl_hw.h
+@@ -387,6 +387,11 @@ enum virgl_formats {
+    VIRGL_FORMAT_ASTC_12x12_SRGB         = 306,
+ 
+    VIRGL_FORMAT_R10G10B10X2_UNORM       = 308,
++   /* Not in Mesa: video frames for hosts without GBM. The host has a texture for each plane,
++    * the guest converts the colors. Only a patched minigbm asks for them. */
++   VIRGL_FORMAT_SPLIT_NV12              = 309,
++   VIRGL_FORMAT_SPLIT_YV12              = 310,
++
+    VIRGL_FORMAT_A4B4G4R4_UNORM          = 311,
+ 
+    VIRGL_FORMAT_R8_SRGB                 = 312,
+diff --git a/src/vrend/vrend_decode.c b/src/vrend/vrend_decode.c
+index 7774a25..a1cf36f 100644
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -2057,6 +2057,8 @@ static int vrend_decode_ctx_submit_cmd(struct virgl_context *ctx,
+ 
+ #define TRANSFER_HEADER_SIZE 4096
+ 
++   vrend_renderer_begin_submit();
++
+    bret = vrend_hw_switch_context(gdctx->grctx, true);
+    if (bret == false)
+       return EINVAL;
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 7ea111b..93e7497 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -349,6 +349,7 @@ static const  struct {
+ };
+ 
+ struct global_renderer_state {
++   uint64_t submit_count;
+    struct vrend_context *ctx0;
+    struct vrend_context *current_ctx;
+    struct vrend_context *current_hw_ctx;
+@@ -901,8 +902,60 @@ static struct vrend_format_table tex_conv_table[VIRGL_FORMAT_MAX_EXTENDED] =  {0
+ 
+ static uint32_t vrend_renderer_get_video_memory(void);
+ 
++/* The guest allocates video frames as YUV images. With GBM they are a buffer that EGL can import.
++ * Without it, VIRGL_FORMAT_SPLIT_* give every plane a texture of its own, as that is how the guest's
++ * Mesa samples them. NV12 and YV12 themselves aren't reported as supported, for the guest would take
++ * that for GBM, and for the host converting the colors.
++ * Only the guest writes to these, so its memory always has the current contents. Chrome writes there
++ * without a transfer, as if the memory was shared, so the textures are updated before they are used. */
++struct vrend_yuv_plane {
++   enum virgl_formats format;
++   uint32_t width, height, stride;
++   uint64_t offset;
++};
++
++static inline enum virgl_formats vrend_format_from_split_yuv(enum virgl_formats format)
++{
++#if !defined(HAVE_EPOXY_EGL_H) || !defined(ENABLE_GBM_ALLOCATION)
++   if (format == VIRGL_FORMAT_SPLIT_NV12)
++      return VIRGL_FORMAT_NV12;
++   if (format == VIRGL_FORMAT_SPLIT_YV12)
++      return VIRGL_FORMAT_YV12;
++#else
++   (void)format;
++#endif
++   return VIRGL_FORMAT_NONE;
++}
++
++/* Where the planes are in the guest's memory: the layout that minigbm uses for virtio-gpu.
++ * Returns the number of planes. */
++static int vrend_get_yuv_planes(const struct pipe_resource *pr,
++                                struct vrend_yuv_plane planes[VREND_MAX_YUV_PLANES])
++{
++   const uint32_t w = pr->width0, h = pr->height0;
++   const uint32_t cw = DIV_ROUND_UP(w, 2), ch = DIV_ROUND_UP(h, 2);
++
++   if (pr->format == VIRGL_FORMAT_NV12) {
++      planes[0] = (struct vrend_yuv_plane){ VIRGL_FORMAT_R8_UNORM, w, h, w, 0 };
++      planes[1] = (struct vrend_yuv_plane){ VIRGL_FORMAT_R8G8_UNORM, cw, ch, w, (uint64_t)w * h };
++      return 2;
++   }
++
++   /* Android's YV12 */
++   const uint32_t stride = align(w, 32), cstride = align(stride / 2, 16);
++   const uint64_t luma = (uint64_t)stride * h;
++   planes[0] = (struct vrend_yuv_plane){ VIRGL_FORMAT_R8_UNORM, w, h, stride, 0 };
++   planes[1] = (struct vrend_yuv_plane){ VIRGL_FORMAT_R8_UNORM, cw, ch, cstride, luma };
++   planes[2] = (struct vrend_yuv_plane){ VIRGL_FORMAT_R8_UNORM, cw, ch, cstride,
++                                         luma + (uint64_t)cstride * ch };
++   return 3;
++}
++
+ static inline bool vrend_format_can_sample(enum virgl_formats format)
+ {
++   if (vrend_format_from_split_yuv(format))
++      return true;
++
+    if (tex_conv_table[format].bindings & VIRGL_BIND_SAMPLER_VIEW)
+       return true;
+ 
+@@ -931,6 +984,21 @@ static inline bool vrend_format_can_multisample(enum virgl_formats format)
+    return tex_conv_table[format].flags & VIRGL_TEXTURE_CAN_MULTISAMPLE;
+ }
+ 
++/* Metal-backed GL (including ANGLE's GLES 3.0 backend) exposes multisampled
++ * renderbuffer support but cannot create multisample texture objects.  Guest
++ * Mesa/virgl only knows a resource's sample count, not whether the host backs
++ * it with a texture or renderbuffer, so silently allocate multisampled
++ * resources as single-sample textures.  Guest-side MSAA resolves still work
++ * (they become plain blits/copies host-side); visual quality matches a
++ * 1-sample target, but WebGL/Canvas/Chrome initialize and render correctly. */
++static bool vrend_msaa_downgrade_enabled(void)
++{
++   if (has_feature(feat_storage_multisample))
++      return false;
++   const char *renderer = (const char *)glGetString(GL_RENDERER);
++   return renderer && strstr(renderer, "Metal");
++}
++
+ static inline bool vrend_format_can_render(enum virgl_formats format)
+ {
+    return tex_conv_table[format].bindings & VIRGL_BIND_RENDER_TARGET;
+@@ -953,8 +1021,7 @@ static inline bool vrend_format_can_scanout(enum virgl_formats format)
+ 
+    return gbm_device_is_format_supported(gbm->device, gbm_format, GBM_BO_USE_SCANOUT);
+ #else
+-   (void)format;
+-   return true;
++   return !vrend_format_from_split_yuv(format);
+ #endif
+ }
+ 
+@@ -993,6 +1060,11 @@ static GLuint vrend_resource_get_internal_format_override(const struct vrend_res
+     * TODO: perhaps this can be generalized to all alpha-less formats?
+     */
+    const enum virgl_formats format = res->base.format;
++#ifdef ENABLE_METAL
++   /* Metal has no 24bpp or 48bpp formats, these textures do have an X channel */
++   if (res->metal_native)
++      return GL_NONE;
++#endif
+    if (has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE)) {
+       switch (format) {
+       case VIRGL_FORMAT_B8G8R8X8_UNORM:
+@@ -1337,7 +1409,7 @@ vrend_surface_reference(struct vrend_surface **ptr, struct vrend_surface *surf)
+ 
+ static void vrend_destroy_sampler_view(struct vrend_sampler_view *samp)
+ {
+-   if (samp->texture->gl_id != samp->gl_id)
++   if (samp->texture->gl_id != samp->gl_id && !samp->texture->plane_gl_id[0])
+       glDeleteTextures(1, &samp->gl_id);
+    vrend_resource_reference(&samp->texture, NULL);
+    free(samp);
+@@ -2429,7 +2501,9 @@ int vrend_create_surface(struct vrend_context *ctx,
+    surf->first_layer = first_layer;
+    surf->last_layer = last_layer;
+    surf->gl_id = res->gl_id;
+-   surf->nr_samples = nr_samples;
++   /* Resources were downgraded to single-sample textures on Metal; make sure
++    * framebuffer attachment doesn't try implicit-MSAA/texture-multisample paths. */
++   surf->nr_samples = (nr_samples > 1 && vrend_msaa_downgrade_enabled()) ? 0 : nr_samples;
+ 
+    if (!has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER) &&
+          has_bit(res->storage_bits, VREND_STORAGE_GL_IMMUTABLE) &&
+@@ -2869,7 +2943,23 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+       view->srgb_decode = GL_SKIP_DECODE_EXT;
+    }
+ 
+-   if (!has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER)) {
++   if (res->plane_gl_id[0]) {
++      /* Mesa gives the plane as the first layer, or imported the plane as an image of its own. */
++      unsigned plane = view->u.tex.first_layer;
++
++      if (!plane && res->base.format == VIRGL_FORMAT_NV12 &&
++          util_format_get_nr_components(view->format) == 2)
++         plane = 1;
++      if (plane >= ARRAY_SIZE(res->plane_gl_id) || !res->plane_gl_id[plane]) {
++         vrend_resource_reference(&view->texture, NULL);
++         FREE(view);
++         return EINVAL;
++      }
++      view->target = res->target;
++      view->gl_id = res->plane_gl_id[plane];
++      view->levels = 1;
++      view->u.tex.first_level = view->u.tex.last_level = 0;
++   } else if (!has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       enum virgl_formats format;
+       bool needs_view = false;
+ 
+@@ -3813,7 +3903,11 @@ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+ 
+       shader_view->dirty_mask |= (1u << index);
+ 
+-      if (!has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER)) {
++      if (view->texture->plane_gl_id[0]) {
++         glBindTexture(view->target, view->gl_id);
++         for (unsigned int i = 0; i < 4; ++i)
++            glTexParameteri(view->target, GL_TEXTURE_SWIZZLE_R + i, view->gl_swizzle[i]);
++      } else if (!has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+          if (view->texture->gl_id == view->gl_id) {
+             glBindTexture(view->target, view->gl_id);
+ 
+@@ -5360,6 +5454,27 @@ static void vrend_draw_bind_vertex_binding(struct vrend_context *ctx,
+    }
+ }
+ 
++void vrend_renderer_begin_submit(void)
++{
++   vrend_state.submit_count++;
++}
++
++static int vrend_renderer_transfer_yuv(struct vrend_resource *res, const struct iovec *iov,
++                                       int num_iovs, const struct pipe_box *box);
++
++/* The guest can't rely on more than one update for each submit. */
++static void vrend_refresh_yuv(struct vrend_resource *res)
++{
++   if (!res->iov || res->planes_submit == vrend_state.submit_count)
++      return;
++
++   const struct pipe_box box = {
++      .width = res->base.width0, .height = res->base.height0, .depth = 1,
++   };
++   res->planes_submit = vrend_state.submit_count;
++   vrend_renderer_transfer_yuv(res, res->iov, res->num_iovs, &box);
++}
++
+ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+                                               int shader_type,
+                                               GLuint next_sampler_id)
+@@ -5371,6 +5486,12 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+    uint32_t dirty = shader_view->dirty_mask;
+    uint32_t mask = sprog->samplers_used_mask[shader_type];
+ 
++   u_foreach_bit(i, mask) {
++      struct vrend_sampler_view *view = shader_view->views[i];
++      if (view && view->texture && view->texture->plane_gl_id[0])
++         vrend_refresh_yuv(view->texture);
++   }
++
+    while (mask) {
+       int i = u_bit_scan(&mask);
+       struct vrend_sampler_view *tview = shader_view->views[i];
+@@ -8244,7 +8365,8 @@ static int check_resource_valid(const struct vrend_renderer_resource_create_args
+ 
+    /* only texture 2d and 2d array can have multiple samples */
+    if (args->nr_samples > 1) {
+-      if (!vrend_format_can_multisample(args->format)) {
++      if (!vrend_format_can_multisample(args->format) &&
++          !vrend_msaa_downgrade_enabled()) {
+          snprintf(errmsg, 256, "Unsupported multisample texture format %s",
+                   util_format_name(args->format));
+          return -1;
+@@ -8771,6 +8893,10 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+    if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
+       return;
+ 
++   /* A CAMetalLayer can't present this format, and ANGLE doesn't upload to it */
++   if (format == VIRGL_FORMAT_B5G6R5_UNORM)
++      return;
++
+    if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
+       goto fail;
+ 
+@@ -8865,6 +8991,39 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
+ #endif
+ }
+ 
++static int vrend_resource_alloc_yuv(struct vrend_resource *gr)
++{
++   struct vrend_texture *gt = (struct vrend_texture *)gr;
++   struct vrend_yuv_plane planes[VREND_MAX_YUV_PLANES];
++
++   if (gr->base.target != PIPE_TEXTURE_2D || gr->base.last_level || gr->base.nr_samples > 1 ||
++       gr->base.array_size > 1)
++      return EINVAL;
++
++   gr->target = GL_TEXTURE_2D;
++   gr->storage_bits |= VREND_STORAGE_GL_TEXTURE;
++
++   const int num_planes = vrend_get_yuv_planes(&gr->base, planes);
++   glGenTextures(num_planes, gr->plane_gl_id);
++   gr->gl_id = gr->plane_gl_id[0];
++   for (int i = 0; i < num_planes; i++) {
++      const struct vrend_format_table *f = &tex_conv_table[planes[i].format];
++
++      glBindTexture(GL_TEXTURE_2D, gr->plane_gl_id[i]);
++      glTexImage2D(GL_TEXTURE_2D, 0, f->internalformat, planes[i].width, planes[i].height, 0,
++                   f->glformat, f->gltype, NULL);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
++   }
++   glBindTexture(GL_TEXTURE_2D, 0);
++
++   gt->state.max_lod = -1;
++   gt->cur_swizzle[0] = gt->cur_swizzle[1] = gt->cur_swizzle[2] = gt->cur_swizzle[3] = -1;
++   gt->cur_base = -1;
++   gt->cur_max = 10000;
++   return 0;
++}
++
+ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+                                         enum virgl_formats format,
+                                         void *image_oes)
+@@ -8890,6 +9049,15 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+       image_oes = gr->egl_image;
+    }
+ 
++   if (pr->nr_samples > 1 && vrend_msaa_downgrade_enabled()) {
++      /* Metal-backed GL has no multisample textures: bind/allocate as a regular
++       * single-sample texture from the very start (the GL texture object's type is
++       * fixed by its first bind target). */
++      virgl_debug("[VREND] Metal backend: MSAA texture requested (samples=%d, target=0x%x), downgrading to non-MSAA\n",
++                  pr->nr_samples, pr->target);
++      pr->nr_samples = 0;
++   }
++
+    gr->target = tgsitargettogltarget(pr->target, pr->nr_samples);
+    gr->storage_bits |= VREND_STORAGE_GL_TEXTURE;
+ 
+@@ -8950,19 +9118,7 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+       }
+ 
+       if (pr->nr_samples > 1) {
+-         /* Metal backend (macOS): Silently downgrade MSAA to non-MSAA when not supported.
+-          * gl=es mode (ANGLE) handles MSAA correctly, so only apply this workaround
+-          * for desktop GL where Metal backend doesn't support multisampled textures. */
+-         const char *renderer_str = (const char *)glGetString(GL_RENDERER);
+-         bool is_metal_backend = (renderer_str && strstr(renderer_str, "Metal"));
+-         
+-         if (is_metal_backend && !vrend_state.use_gles && !has_feature(feat_storage_multisample)) {
+-            /* Metal backend: No MSAA support, downgrade to regular texture */
+-            virgl_debug("[VREND] Metal backend: MSAA texture requested (samples=%d, target=0x%x), downgrading to non-MSAA\n",
+-                        pr->nr_samples, gr->target);
+-            gr->target = (gr->target == GL_TEXTURE_2D_MULTISAMPLE) ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY;
+-            pr->nr_samples = 0;
+-         } else if (format_can_texture_storage) {
++         if (format_can_texture_storage) {
+             if (gr->target == GL_TEXTURE_2D_MULTISAMPLE) {
+                glTexStorage2DMultisample(gr->target, pr->nr_samples,
+                                          internalformat, pr->width0, pr->height0,
+@@ -9117,7 +9273,14 @@ vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args
+       ret = vrend_resource_alloc_buffer(gr, args->flags);
+    } else {
+       const enum virgl_formats format = gr->base.format;
+-      ret = vrend_resource_alloc_texture(gr, format, image_oes);
++      const enum virgl_formats yuv = vrend_format_from_split_yuv(format);
++
++      if (yuv) {
++         gr->base.format = yuv;
++         ret = image_oes ? EINVAL : vrend_resource_alloc_yuv(gr);
++      } else {
++         ret = vrend_resource_alloc_texture(gr, format, image_oes);
++      }
+    }
+ 
+    if (ret) {
+@@ -9130,7 +9293,9 @@ vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args
+ 
+ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ {
+-   if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
++   if (res->plane_gl_id[0]) {
++      glDeleteTextures(ARRAY_SIZE(res->plane_gl_id), res->plane_gl_id);
++   } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
+       glDeleteTextures(1, &res->gl_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       glDeleteBuffers(1, &res->gl_id);
+@@ -9516,6 +9681,9 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+ {
+    void *data;
+ 
++   if (res->plane_gl_id[0])
++      return EINVAL;
++
+    if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
+        has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
+       return vrend_copy_iovec(iov, num_iovs, info->offset,
+@@ -10198,6 +10366,9 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
+                               info->box->width, res->ptr);
+    }
+ 
++   if (res->plane_gl_id[0])
++      return EINVAL;
++
+    if (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) {
+       assert(!res->iov);
+       vrend_write_to_iovec(iov, num_iovs, info->offset,
+@@ -10242,6 +10413,57 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+                                     struct vrend_resource *dst_res,
+                                     const struct pipe_blit_info *info);
+ 
++/* Like with GBM, the box is the only thing that counts: offset and strides are the image's own. */
++static int vrend_renderer_transfer_yuv(struct vrend_resource *res, const struct iovec *iov,
++                                       int num_iovs, const struct pipe_box *box)
++{
++   struct vrend_yuv_plane planes[VREND_MAX_YUV_PLANES];
++   const int num_planes = vrend_get_yuv_planes(&res->base, planes);
++   const uint64_t size = vrend_get_iovec_size(iov, num_iovs);
++   int ret = 0;
++
++   if (!box->width || !box->height || !box->depth)
++      return 0;
++
++   glBindBufferARB(GL_PIXEL_UNPACK_BUFFER, 0);
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++   for (int i = 0; i < num_planes; i++) {
++      const struct vrend_yuv_plane *p = &planes[i];
++      const struct vrend_format_table *f = &tex_conv_table[p->format];
++      const uint32_t sub = i ? 2 : 1, bpp = util_format_get_blocksize(p->format);
++      const uint32_t x = box->x / sub, y = box->y / sub;
++      const uint32_t w = DIV_ROUND_UP(box->x + box->width, sub) - x;
++      const uint32_t h = DIV_ROUND_UP(box->y + box->height, sub) - y;
++      const uint64_t start = p->offset + (uint64_t)y * p->stride + x * bpp;
++      const uint64_t len = (uint64_t)(h - 1) * p->stride + w * bpp;
++      const char *data;
++      char *copy = NULL;
++
++      if (start + len > size) {
++         ret = EINVAL;
++         break;
++      }
++      if (num_iovs == 1) {
++         data = (const char *)iov[0].iov_base + start;
++      } else {
++         data = copy = malloc(len);
++         if (!copy) {
++            ret = ENOMEM;
++            break;
++         }
++         vrend_read_from_iovec(iov, num_iovs, start, copy, len);
++      }
++      glPixelStorei(GL_UNPACK_ROW_LENGTH, p->stride / bpp);
++      glBindTexture(GL_TEXTURE_2D, res->plane_gl_id[i]);
++      glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, f->glformat, f->gltype, data);
++      free(copy);
++   }
++   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++   glBindTexture(GL_TEXTURE_2D, 0);
++   return ret;
++}
++
+ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+                                             struct vrend_resource *res,
+                                             const struct vrend_transfer_info *info,
+@@ -10281,6 +10503,15 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+       return EINVAL;
+    }
+ 
++   if (res->plane_gl_id[0]) {
++      if (transfer_mode == VIRGL_TRANSFER_FROM_HOST)
++         return 0;
++      const int ret = vrend_renderer_transfer_yuv(res, iov, num_iovs, info->box);
++      if (ret)
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
++      return ret;
++   }
++
+    if (!check_iov_bounds(res, info, iov, num_iovs)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
+       return EINVAL;
+@@ -12863,7 +13094,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+    for (i = 0; i < VIRGL_FORMAT_MAX; i++) {
+       enum virgl_formats fmt = (enum virgl_formats)i;
+       if (tex_conv_table[i].internalformat != 0 || fmt == VIRGL_FORMAT_YV12 ||
+-          fmt == VIRGL_FORMAT_NV12) {
++          fmt == VIRGL_FORMAT_NV12 || vrend_format_from_split_yuv(fmt)) {
+          if (vrend_format_can_sample(fmt)) {
+             set_format_bit(&caps->v1.sampler, fmt);
+             if (vrend_format_can_render(fmt))
+@@ -13147,20 +13378,6 @@ angle_done:
+    caps->v1.max_samples = vrend_renderer_query_multisample_caps(caps->v1.max_samples, &caps->v2);
+    virgl_debug("[VREND CAPS] After query_multisample_caps: max_samples=%u\n", caps->v1.max_samples);
+    
+-   /* For macOS Metal backend: Override to max_samples=1 to trigger Mesa's fake_sw_msaa.
+-    * Even though MSAA tests confirm 4 samples work, Mesa's format queries can't verify
+-    * multisample support, causing MaxSamples=0. Reporting 1 triggers fake_sw_msaa workaround.
+-    * Apply to both desktop GL and GLES (ANGLE) modes. */
+-   const char *version = (const char *)glGetString(GL_VERSION);
+-   bool is_metal = (version && strstr(version, "Metal"));
+-   bool is_angle = (version && strstr(version, "ANGLE"));
+-   if ((is_metal || is_angle) && caps->v1.max_samples > 1) {
+-      virgl_debug("[VREND CAPS] %s backend: Overriding max_samples %u -> 1 for fake_sw_msaa\n", 
+-                  is_angle ? "ANGLE" : "Metal",
+-                  caps->v1.max_samples);
+-      caps->v1.max_samples = 1;
+-   }
+-
+    caps->v2.capability_bits |= VIRGL_CAP_TGSI_INVARIANT | VIRGL_CAP_SET_MIN_SAMPLES |
+                                VIRGL_CAP_TGSI_PRECISE | VIRGL_CAP_APP_TWEAK_SUPPORT;
+ 
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 814eb7e..cd63ada 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -36,6 +36,7 @@
+ #include "vrend_winsys_gbm.h"
+ #else
+ #define VIRGL_GBM_MAX_PLANES 4
++#define VREND_MAX_YUV_PLANES 3
+ #endif
+ #include "virgl_hw.h"
+ #include <epoxy/gl.h>
+@@ -107,6 +108,9 @@ struct vrend_resource {
+    uint64_t mipmap_offsets[VR_MAX_TEXTURE_2D_LEVELS];
+    void *gbm_bo, *egl_image;
+    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
++   /* YUV without GBM: a texture for each plane, the first is also gl_id */
++   GLuint plane_gl_id[VREND_MAX_YUV_PLANES];
++   uint64_t planes_submit; /* the submit that last updated the planes */
+ #ifdef WIN32
+    ID3D11Texture2D *d3d_tex2d;
+ #endif
+@@ -257,6 +261,8 @@ void vrend_clear_surface(struct vrend_context *ctx,
+                          unsigned width, unsigned height,
+                          bool render_condition_enabled);
+ 
++void vrend_renderer_begin_submit(void);
++
+ int vrend_draw_vbo(struct vrend_context *ctx,
+                    const struct pipe_draw_info *info,
+                    uint32_t cso, uint32_t indirect_handle, uint32_t indirect_draw_count_handle);
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+index 184a5ee..f51fb1a 100644
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -316,7 +316,7 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+       EGL_ALPHA_SIZE, 0,
+       EGL_NONE,
+    };
+-   static const EGLint ctx_att[] = {
++   EGLint ctx_att[] = {
+       EGL_CONTEXT_CLIENT_VERSION, 2,
+       EGL_NONE
+    };
+@@ -333,8 +333,10 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+    if (!egl)
+       return NULL;
+ 
+-   if (gles)
+-      conf_att[3] = EGL_OPENGL_ES2_BIT;
++   if (gles) {
++      conf_att[3] = EGL_OPENGL_ES3_BIT;
++      ctx_att[1] = 3;
++   }
+ 
+    if (surfaceless)
+       conf_att[1] = EGL_PBUFFER_BIT;

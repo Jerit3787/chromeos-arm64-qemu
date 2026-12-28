@@ -1,0 +1,28 @@
+--- a/drivers/power/supply/goldfish_battery.c	2026-12-29 00:26:22
++++ b/drivers/power/supply/goldfish_battery.c	2026-12-29 00:26:22
+@@ -113,6 +113,7 @@
+ 		val->intval = GOLDFISH_BATTERY_READ(data, BATTERY_TEMP);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
+ 		val->intval = GOLDFISH_BATTERY_READ(data,
+ 						    BATTERY_CHARGE_COUNTER);
+ 		break;
+@@ -123,6 +124,7 @@
+ 		val->intval = GOLDFISH_BATTERY_READ(data, BATTERY_CURRENT_AVG);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+ 		val->intval = GOLDFISH_BATTERY_READ(data,
+ 						    BATTERY_CHARGE_FULL_UAH);
+ 		break;
+@@ -149,6 +151,9 @@
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_CURRENT_AVG,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL,
++	/* Chrome OS's powerd needs these two. */
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+ 	POWER_SUPPLY_PROP_CYCLE_COUNT,
+ };
+ 

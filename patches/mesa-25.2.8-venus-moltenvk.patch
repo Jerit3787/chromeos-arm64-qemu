@@ -1,0 +1,1659 @@
+diff -Nur a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -72,6 +72,7 @@
+   'vn_queue.c',
+   'vn_render_pass.c',
+   'vn_ring.c',
++  'vn_shadow.c',
+   'vn_renderer_internal.c',
+   'vn_renderer_util.c',
+   'vn_renderer_vtest.c',
+@@ -127,7 +128,8 @@
+   link_with : vn_libs,
+   dependencies : [vn_deps],
+   c_args : [vn_flags],
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections],
++  # The thread-specific data destructor (vn_tls_free) must outlive dlclose().
++  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, '-Wl,-z,nodelete'],
+   link_depends : vulkan_icd_link_depends,
+   gnu_symbol_visibility : 'hidden',
+   install : true,
+diff -Nur a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -737,6 +737,7 @@
+    /* reset cmd builder */
+    vk_free(&cmd->base.vk.pool->alloc, cmd->builder.present_src_images);
+    vn_cmd_pool_free_query_records(cmd_pool, &cmd->builder.query_records);
++   util_dynarray_fini(&cmd->builder.shadow_transfers);
+    memset(&cmd->builder, 0, sizeof(cmd->builder));
+    list_inithead(&cmd->builder.query_records);
+ 
+@@ -1707,11 +1708,19 @@
+    pImageMemoryBarriers = vn_cmd_pipeline_barrier_fix_image_memory_barriers(
+       cmd, pImageMemoryBarriers, imageMemoryBarrierCount);
+ 
++   void *shadow_tmp;
++   pImageMemoryBarriers =
++      vn_shadow_fix_barriers(commandBuffer, pImageMemoryBarriers,
++                             imageMemoryBarrierCount, &srcStageMask,
++                             &shadow_tmp);
++
+    VN_CMD_ENQUEUE(vkCmdPipelineBarrier, commandBuffer, srcStageMask,
+                   dstStageMask, dependencyFlags, memoryBarrierCount,
+                   pMemoryBarriers, bufferMemoryBarrierCount,
+                   pBufferMemoryBarriers, imageMemoryBarrierCount,
+                   pImageMemoryBarriers);
++
++   free(shadow_tmp);
+ }
+ 
+ void
+@@ -1723,7 +1732,14 @@
+ 
+    pDependencyInfo = vn_cmd_fix_dependency_infos(cmd, 1, pDependencyInfo);
+ 
++   void *shadow_tmp;
++   VkDependencyInfo shadow_info;
++   pDependencyInfo = vn_shadow_fix_dependency_info(
++      commandBuffer, pDependencyInfo, &shadow_info, &shadow_tmp);
++
+    VN_CMD_ENQUEUE(vkCmdPipelineBarrier2, commandBuffer, pDependencyInfo);
++
++   free(shadow_tmp);
+ }
+ 
+ void
+@@ -1950,6 +1966,8 @@
+       struct vn_command_buffer *secondary_cmd =
+          vn_command_buffer_from_handle(pCommandBuffers[i]);
+       vn_cmd_merge_query_records(primary_cmd, secondary_cmd);
++      util_dynarray_append_dynarray(&primary_cmd->builder.shadow_transfers,
++                                    &secondary_cmd->builder.shadow_transfers);
+    }
+ }
+ 
+diff -Nur a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -15,6 +15,8 @@
+ 
+ #include "vn_cs.h"
+ 
++#include "util/u_dynarray.h"
++
+ struct vn_command_pool {
+    struct vn_command_pool_base base;
+ 
+@@ -65,6 +67,8 @@
+    bool is_simultaneous;
+    /* track the recorded queries and resets */
+    struct list_head query_records;
++   /* track the copies for imported dma-bufs, see vn_shadow.h */
++   struct util_dynarray shadow_transfers;
+ };
+ 
+ struct vn_query_feedback_cmd;
+diff -Nur a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -271,7 +271,8 @@
+ 
+       if (app_exts->ANDROID_native_buffer) {
+          /* see vn_QueueSignalReleaseImageANDROID */
+-         if (!app_exts->KHR_external_fence_fd) {
++         if (!app_exts->KHR_external_fence_fd &&
++             !physical_dev->renderer_sync_fd.fence_export_emulated) {
+             assert(physical_dev->renderer_sync_fd.fence_exportable);
+             extra_exts[extra_count++] =
+                VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
+@@ -315,6 +316,10 @@
+          VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME;
+    }
+ 
++   if (app_exts->KHR_external_fence_fd &&
++       physical_dev->renderer_sync_fd.fence_export_emulated)
++      block_exts[block_count++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
++
+    if (app_exts->KHR_map_memory2) {
+       /* see vn_physical_device_get_native_extensions */
+       block_exts[block_count++] = VK_KHR_MAP_MEMORY_2_EXTENSION_NAME;
+@@ -494,6 +499,7 @@
+ 
+    vn_buffer_reqs_cache_init(dev);
+    vn_image_reqs_cache_init(dev);
++   vn_shadow_device_init(dev);
+ 
+    /* This is a WA to allow fossilize replay to detect if the host side shader
+     * cache is no longer up to date.
+@@ -586,6 +592,7 @@
+    if (!dev)
+       return;
+ 
++   vn_shadow_device_fini(dev);
+    vn_image_reqs_cache_fini(dev);
+    vn_buffer_reqs_cache_fini(dev);
+ 
+diff -Nur a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -17,6 +17,7 @@
+ #include "vn_device_memory.h"
+ #include "vn_feedback.h"
+ #include "vn_image.h"
++#include "vn_shadow.h"
+ 
+ struct vn_device {
+    struct vn_device_base base;
+@@ -44,6 +45,8 @@
+ 
+    struct vn_buffer_reqs_cache buffer_reqs_cache;
+    struct vn_image_reqs_cache image_reqs_cache;
++
++   struct vn_shadow_device shadow;
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_device,
+                        base.vk.base,
+diff -Nur a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -12,6 +12,7 @@
+ 
+ #include "venus-protocol/vn_protocol_driver_device_memory.h"
+ #include "venus-protocol/vn_protocol_driver_transport.h"
++#include "util/os_file.h"
+ #include "vk_debug_utils.h"
+ 
+ #include "vn_android.h"
+@@ -343,7 +344,8 @@
+                 : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    }
+    const uint64_t mem_obj_id =
+-      (mem_vk->import_handle_type | mem_vk->export_handle_types)
++      mem->base_bo &&
++            (mem_vk->import_handle_type | mem_vk->export_handle_types)
+          ? mem->base_bo->res_id
+          : mem->base.id;
+    const VkMemoryType *mem_type = &dev->physical_device->memory_properties
+@@ -386,6 +388,9 @@
+    VkResult result;
+    if (mem->base.vk.ahardware_buffer) {
+       result = vn_android_device_import_ahb(dev, mem, dedicated_info);
++   } else if (import_fd_info && dev->shadow.enabled) {
++      result = vn_shadow_import_memory(dev, mem, pAllocateInfo,
++                                       import_fd_info->fd);
+    } else if (import_fd_info) {
+       result = vn_device_memory_import_dma_buf(dev, mem, pAllocateInfo, false,
+                                                import_fd_info->fd);
+@@ -424,6 +429,7 @@
+       vn_ring_wait_roundtrip(dev->primary_ring, mem->bo_roundtrip_seqno);
+ 
+    vn_device_memory_free_simple(dev, mem);
++   vn_shadow_buf_unref(dev, mem->shadow_buf);
+    vk_device_memory_destroy(&dev->base.vk, pAllocator, &mem->base.vk);
+ }
+ 
+@@ -565,8 +571,12 @@
+    assert(pGetFdInfo->handleType &
+           (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT));
+-   assert(mem->base_bo);
+-   *pFd = vn_renderer_bo_export_dma_buf(dev->renderer, mem->base_bo);
++   if (mem->shadow_buf) {
++      *pFd = os_dupfd_cloexec(mem->shadow_buf->fd);
++   } else {
++      assert(mem->base_bo);
++      *pFd = vn_renderer_bo_export_dma_buf(dev->renderer, mem->base_bo);
++   }
+    if (*pFd < 0)
+       return vn_error(dev->instance, VK_ERROR_TOO_MANY_OBJECTS);
+ 
+@@ -579,6 +589,11 @@
+                                  uint64_t *out_alloc_size,
+                                  uint32_t *out_mem_type_bits)
+ {
++   if (dev->shadow.enabled) {
++      return vn_shadow_get_dma_buf_properties(dev, fd, out_alloc_size,
++                                              out_mem_type_bits);
++   }
++
+    VkDevice device = vn_device_to_handle(dev);
+ 
+    struct vn_renderer_bo *bo;
+diff -Nur a/src/virtio/vulkan/vn_device_memory.h b/src/virtio/vulkan/vn_device_memory.h
+--- a/src/virtio/vulkan/vn_device_memory.h
++++ b/src/virtio/vulkan/vn_device_memory.h
+@@ -19,6 +19,9 @@
+    /* non-NULL when mappable or external */
+    struct vn_renderer_bo *base_bo;
+ 
++   /* non-NULL for an imported dma-buf that the host cannot import */
++   struct vn_shadow_buf *shadow_buf;
++
+    /* ensure renderer side resource create is called after vkAllocateMemory
+     *
+     * 1. driver submits vkAllocateMemory (alloc) via ring for a ring seqno
+diff -Nur a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -707,7 +707,14 @@
+             pCreateInfo, renderer_handle_type, &local_info);
+       }
+ 
+-      result = vn_image_create(dev, pCreateInfo, alloc, &img);
++      const VkImageDrmFormatModifierExplicitCreateInfoEXT *shadow_info =
++         vn_shadow_image_wanted(dev, pCreateInfo);
++      if (shadow_info) {
++         result = vn_shadow_image_create(dev, pCreateInfo, shadow_info, alloc,
++                                         &img);
++      } else {
++         result = vn_image_create(dev, pCreateInfo, alloc, &img);
++      }
+    }
+ 
+    if (result != VK_SUCCESS)
+@@ -739,6 +746,7 @@
+    if (!img->deferred_info || img->deferred_info->initialized)
+       vn_async_vkDestroyImage(dev->primary_ring, device, image, NULL);
+ 
++   vn_shadow_image_fini(dev, img);
+    vn_image_deferred_info_fini(img, alloc);
+ 
+    vk_image_destroy(&dev->base.vk, alloc, &img->base.vk);
+@@ -837,17 +845,39 @@
+          return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
+    }
+ 
+-   vn_async_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
+-                               pBindInfos);
++   bool has_shadow = false;
++   for (uint32_t i = 0; i < bindInfoCount; i++)
++      has_shadow |= vn_image_from_handle(pBindInfos[i].image)->shadow != NULL;
++
++   if (!has_shadow) {
++      vn_async_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
++                                  pBindInfos);
++   }
+ 
++   VkResult result = VK_SUCCESS;
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
++      VkResult bind_result = VK_SUCCESS;
++      if (has_shadow) {
++         struct vn_image *img = vn_image_from_handle(pBindInfos[i].image);
++         if (img->shadow) {
++            bind_result = vn_shadow_image_bind(
++               dev, img, vn_device_memory_from_handle(pBindInfos[i].memory),
++               pBindInfos[i].memoryOffset);
++            if (bind_result != VK_SUCCESS)
++               result = vn_error(dev->instance, bind_result);
++         } else {
++            vn_async_vkBindImageMemory2(dev->primary_ring, device, 1,
++                                        &pBindInfos[i]);
++         }
++      }
++
+       const VkBindMemoryStatus *bind_status =
+          vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+       if (bind_status)
+-         *bind_status->pResult = VK_SUCCESS;
++         *bind_status->pResult = bind_result;
+    }
+ 
+-   return VK_SUCCESS;
++   return result;
+ }
+ 
+ VkResult
+@@ -858,6 +888,11 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
++   if (vn_image_from_handle(image)->shadow) {
++      pProperties->drmFormatModifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++      return VK_SUCCESS;
++   }
++
+    /* TODO local cache */
+    return vn_call_vkGetImageDrmFormatModifierPropertiesEXT(
+       dev->primary_ring, device, image, pProperties);
+@@ -894,6 +929,28 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_image *img = vn_image_from_handle(image);
+ 
++   if (img->shadow) {
++      uint32_t i = 0;
++      switch (pSubresource->aspectMask) {
++      case VK_IMAGE_ASPECT_PLANE_1_BIT:
++      case VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT:
++         i = 1;
++         break;
++      case VK_IMAGE_ASPECT_PLANE_2_BIT:
++      case VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT:
++         i = 2;
++         break;
++      default:
++         break;
++      }
++      *pLayout = (VkSubresourceLayout){
++         .offset = img->shadow->planes[i].offset,
++         .size = img->shadow->planes[i].size,
++         .rowPitch = img->shadow->planes[i].row_pitch,
++      };
++      return;
++   }
++
+    /* override aspect mask for ahb images with tiling modifier */
+    VkImageSubresource local_subresource;
+    const VkImageAspectFlags aspect =
+@@ -1188,6 +1245,13 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_image *img = vn_image_from_handle(image);
+ 
++   if (img->shadow) {
++      vn_GetImageSubresourceLayout(device, image,
++                                   &pSubresource->imageSubresource,
++                                   &pLayout->subresourceLayout);
++      return;
++   }
++
+    /* override aspect mask for ahb images with tiling modifier */
+    VkImageSubresource2 local_subresource;
+    const VkImageAspectFlags aspect =
+diff -Nur a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -55,9 +55,14 @@
+    bool initialized;
+ };
+ 
++struct vn_shadow_image;
++
+ struct vn_image {
+    struct vn_image_base base;
+ 
++   /* non-NULL if the image stands in for an imported dma-buf */
++   struct vn_shadow_image *shadow;
++
+    struct vn_image_memory_requirements requirements[4];
+ 
+    /* For VK_ANDROID_external_memory_android_hardware_buffer, real image
+diff -Nur a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -20,6 +20,7 @@
+ 
+ #include "vn_android.h"
+ #include "vn_instance.h"
++#include "vn_shadow.h"
+ 
+ #define IMAGE_FORMAT_CACHE_MAX_ENTRIES 100
+ 
+@@ -1064,6 +1065,14 @@
+          VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT;
+    }
+ 
++   /* The sync file comes from the virtio-gpu kernel driver. All the renderer
++    * has to do is to reset the fence, which is possible without export.
++    */
++   if (!physical_dev->renderer_sync_fd.fence_exportable) {
++      physical_dev->renderer_sync_fd.fence_exportable = true;
++      physical_dev->renderer_sync_fd.fence_export_emulated = true;
++   }
++
+    physical_dev->external_fence_handles = 0;
+ 
+    if (physical_dev->instance->renderer->info.has_external_sync) {
+@@ -2229,6 +2238,7 @@
+    vn_call_vkGetPhysicalDeviceFormatProperties2(ring, physicalDevice, format,
+                                                 pFormatProperties);
+    vn_sanitize_format_properties(format, props, props3);
++   vn_shadow_fix_format_properties(physical_dev, format, pFormatProperties);
+ 
+    simple_mtx_lock(&physical_dev->format_update_mutex);
+    if (entry && !entry->valid) {
+@@ -2890,6 +2900,24 @@
+       pImageFormatInfo = &local_info.format;
+    }
+ 
++   /* See vn_shadow.h: the image won't be linear. */
++   if (vn_shadow_wants_optimal_tiling(physical_dev, pImageFormatInfo)) {
++      if (pImageFormatInfo != &local_info.format) {
++         pImageFormatInfo = vn_physical_device_fix_image_format_info(
++            pImageFormatInfo, renderer_handle_type, &local_info);
++      }
++      if (pImageFormatInfo) {
++         VkBaseOutStructure *cur = (void *)&local_info.format;
++         while (cur->pNext) {
++            if (cur->pNext == (void *)&local_info.modifier)
++               cur->pNext = cur->pNext->pNext;
++            else
++               cur = cur->pNext;
++         }
++         local_info.format.tiling = VK_IMAGE_TILING_OPTIMAL;
++      }
++   }
++
+    /* Check if image format props is in the cache. */
+    uint8_t key[SHA1_DIGEST_LENGTH] = { 0 };
+    const bool cacheable = vn_image_get_image_format_key(
+diff -Nur a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -118,6 +118,8 @@
+ 
+    struct {
+       bool fence_exportable;
++      /* the renderer cannot export, see vn_GetFenceFdKHR */
++      bool fence_export_emulated;
+       bool semaphore_exportable;
+       bool semaphore_importable;
+    } renderer_sync_fd;
+diff -Nur a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1117,6 +1117,149 @@
+    return VK_SUCCESS;
+ }
+ 
++/*
++ * Submit batches that acquire or release imported dma-bufs, see vn_shadow.h.
++ * The signal operations of a batch must only happen once its dma-bufs have been
++ * written. So a batch with releases is split after the last command buffer that
++ * has one.
++ */
++static bool
++vn_queue_needs_shadow_submit(const struct vn_queue_submission *submit)
++{
++   struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
++   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
++   if (!dev->shadow.enabled)
++      return false;
++
++   for (uint32_t i = 0; i < submit->batch_count; i++) {
++      const bool v2 = submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++      const uint32_t count =
++         v2 ? submit->submit2_batches[i].commandBufferInfoCount
++            : submit->submit_batches[i].commandBufferCount;
++      for (uint32_t j = 0; j < count; j++) {
++         struct vn_command_buffer *cmd = vn_command_buffer_from_handle(
++            v2 ? submit->submit2_batches[i].pCommandBufferInfos[j].commandBuffer
++               : submit->submit_batches[i].pCommandBuffers[j]);
++         if (cmd->builder.shadow_transfers.size)
++            return true;
++      }
++   }
++   return false;
++}
++
++static VkResult
++vn_queue_shadow_submit(const struct vn_queue_submission *submit)
++{
++   struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
++   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
++   const bool v2 = submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++   VkResult result;
++
++   for (uint32_t i = 0; i < submit->batch_count; i++) {
++      VkSubmitInfo first1, rest1;
++      VkSubmitInfo2 first2, rest2;
++      VkTimelineSemaphoreSubmitInfo wait_values, signal_values;
++      uint32_t count;
++
++      if (v2) {
++         first2 = rest2 = submit->submit2_batches[i];
++         count = first2.commandBufferInfoCount;
++      } else {
++         first1 = rest1 = submit->submit_batches[i];
++         count = first1.commandBufferCount;
++      }
++
++      uint32_t split = 0;
++      bool any = false;
++      for (uint32_t j = 0; j < count; j++) {
++         VkCommandBuffer cmd = v2 ? first2.pCommandBufferInfos[j].commandBuffer
++                                  : first1.pCommandBuffers[j];
++         if (vn_shadow_cmd_has_transfer(cmd, true))
++            split = j + 1;
++         any |= split || vn_shadow_cmd_has_transfer(cmd, false);
++      }
++
++      if (any) {
++         /* The staging buffers must be idle before the CPU writes them. */
++         result = vn_QueueWaitIdle(submit->queue_handle);
++         if (result != VK_SUCCESS)
++            return result;
++         for (uint32_t j = 0; j < count; j++) {
++            vn_shadow_cmd_sync(dev,
++                               v2 ? first2.pCommandBufferInfos[j].commandBuffer
++                                  : first1.pCommandBuffers[j],
++                               false);
++         }
++      }
++
++      if (split) {
++         struct vn_queue_submission first = {
++            .batch_type = submit->batch_type,
++            .queue_handle = submit->queue_handle,
++            .batch_count = 1,
++         };
++         if (v2) {
++            first2.commandBufferInfoCount = split;
++            first2.signalSemaphoreInfoCount = 0;
++            rest2.waitSemaphoreInfoCount = 0;
++            rest2.commandBufferInfoCount -= split;
++            rest2.pCommandBufferInfos += split;
++            first.submit2_batches = &first2;
++         } else {
++            const VkTimelineSemaphoreSubmitInfo *timeline =
++               vk_find_struct_const(first1.pNext,
++                                    TIMELINE_SEMAPHORE_SUBMIT_INFO);
++            first1.pNext = rest1.pNext = NULL;
++            if (timeline) {
++               wait_values = signal_values = *timeline;
++               wait_values.pNext = signal_values.pNext = NULL;
++               wait_values.signalSemaphoreValueCount = 0;
++               signal_values.waitSemaphoreValueCount = 0;
++               first1.pNext = &wait_values;
++               rest1.pNext = &signal_values;
++            }
++            first1.commandBufferCount = split;
++            first1.signalSemaphoreCount = 0;
++            rest1.waitSemaphoreCount = 0;
++            rest1.commandBufferCount -= split;
++            rest1.pCommandBuffers += split;
++            first.submit_batches = &first1;
++         }
++
++         result = vn_queue_submit(&first);
++         if (result != VK_SUCCESS)
++            return result;
++         result = vn_QueueWaitIdle(submit->queue_handle);
++         if (result != VK_SUCCESS)
++            return result;
++         for (uint32_t j = 0; j < split; j++) {
++            vn_shadow_cmd_sync(
++               dev,
++               v2 ? submit->submit2_batches[i].pCommandBufferInfos[j].commandBuffer
++                  : submit->submit_batches[i].pCommandBuffers[j],
++               true);
++         }
++      }
++
++      struct vn_queue_submission rest = {
++         .batch_type = submit->batch_type,
++         .queue_handle = submit->queue_handle,
++         .batch_count = 1,
++         .fence_handle =
++            i == submit->batch_count - 1 ? submit->fence_handle : VK_NULL_HANDLE,
++      };
++      if (v2)
++         rest.submit2_batches = &rest2;
++      else
++         rest.submit_batches = &rest1;
++      result = vn_queue_submit(&rest);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   return VK_SUCCESS;
++}
++
+ VkResult
+ vn_QueueSubmit(VkQueue queue,
+                uint32_t submitCount,
+@@ -1135,6 +1278,9 @@
+       .fence_handle = fence,
+    };
+ 
++   if (vn_queue_needs_shadow_submit(&submit))
++      return vn_queue_shadow_submit(&submit);
++
+    return vn_queue_submit(&submit);
+ }
+ 
+@@ -1156,6 +1302,9 @@
+       .fence_handle = fence,
+    };
+ 
++   if (vn_queue_needs_shadow_submit(&submit))
++      return vn_queue_shadow_submit(&submit);
++
+    return vn_queue_submit(&submit);
+ }
+ 
+@@ -1538,6 +1687,14 @@
+    if (result != VK_SUCCESS)
+       goto out_payloads_fini;
+ 
++   VkFenceCreateInfo local_info;
++   if (fence->is_external &&
++       dev->physical_device->renderer_sync_fd.fence_export_emulated) {
++      local_info = *pCreateInfo;
++      local_info.pNext = NULL;
++      pCreateInfo = &local_info;
++   }
++
+    *pFence = vn_fence_to_handle(fence);
+    vn_async_vkCreateFence(dev->primary_ring, device, pCreateInfo, NULL,
+                           pFence);
+@@ -1838,8 +1995,15 @@
+       if (result != VK_SUCCESS)
+          return vn_error(dev->instance, result);
+ 
+-      vn_async_vkResetFenceResourceMESA(dev->primary_ring, device,
+-                                        pGetFdInfo->fence);
++      if (dev->physical_device->renderer_sync_fd.fence_export_emulated) {
++         vn_async_vkWaitForFences(dev->primary_ring, device, 1,
++                                  &pGetFdInfo->fence, VK_TRUE, UINT64_MAX);
++         vn_async_vkResetFences(dev->primary_ring, device, 1,
++                                &pGetFdInfo->fence);
++      } else {
++         vn_async_vkResetFenceResourceMESA(dev->primary_ring, device,
++                                           pGetFdInfo->fence);
++      }
+ 
+       vn_sync_payload_release(dev, &fence->temporary);
+       fence->payload = &fence->permanent;
+diff -Nur a/src/virtio/vulkan/vn_shadow.c b/src/virtio/vulkan/vn_shadow.c
+--- a/src/virtio/vulkan/vn_shadow.c
++++ b/src/virtio/vulkan/vn_shadow.c
+@@ -0,0 +1,829 @@
++/*
++ * Copyright 2026 Jerit3787
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vn_shadow.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "drm-uapi/drm.h"
++#include "drm-uapi/drm_fourcc.h"
++#include "drm-uapi/virtgpu_drm.h"
++#include "util/os_file.h"
++#include "venus-protocol/vn_protocol_driver_device_memory.h"
++#include "venus-protocol/vn_protocol_driver_image.h"
++#include "vk_format.h"
++
++#include "vn_command_buffer.h"
++#include "vn_device.h"
++#include "vn_device_memory.h"
++#include "vn_image.h"
++#include "vn_physical_device.h"
++
++struct vn_shadow_handle {
++   uint32_t handle;
++   uint32_t refs;
++};
++
++static int
++vn_shadow_ioctl(int fd, unsigned long request, void *arg)
++{
++   int ret;
++   do {
++      ret = ioctl(fd, request, arg);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++   return ret;
++}
++
++static bool
++vn_shadow_is_enabled(const struct vn_physical_device *physical_dev)
++{
++   return physical_dev->renderer_driver_id == VK_DRIVER_ID_MOLTENVK;
++}
++
++/* The renderer has no modifiers and says that all formats have one plane. An
++ * image for an imported video frame gets the tiling that suits the GPU, so its
++ * format features count.
++ */
++void
++vn_shadow_fix_format_properties(const struct vn_physical_device *physical_dev,
++                                VkFormat format,
++                                VkFormatProperties2 *props)
++{
++   const uint32_t plane_count = vk_format_get_plane_count(format);
++   if (!vn_shadow_is_enabled(physical_dev) || plane_count == 1)
++      return;
++
++   const VkFormatFeatureFlags features =
++      props->formatProperties.optimalTilingFeatures &
++      (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
++       VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
++       VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
++       VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
++       VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT |
++       VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT |
++       VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
++       VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT);
++
++   VkDrmFormatModifierPropertiesListEXT *list =
++      vk_find_struct(props->pNext, DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++   if (list) {
++      if (!(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
++         list->drmFormatModifierCount = 0;
++      for (uint32_t i = 0; list->pDrmFormatModifierProperties &&
++                           i < list->drmFormatModifierCount; i++) {
++         list->pDrmFormatModifierProperties[i].drmFormatModifierPlaneCount =
++            plane_count;
++         list->pDrmFormatModifierProperties[i]
++            .drmFormatModifierTilingFeatures = features;
++      }
++   }
++
++   VkDrmFormatModifierPropertiesList2EXT *list2 =
++      vk_find_struct(props->pNext, DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++   if (list2) {
++      if (!(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
++         list2->drmFormatModifierCount = 0;
++      for (uint32_t i = 0; list2->pDrmFormatModifierProperties &&
++                           i < list2->drmFormatModifierCount; i++) {
++         list2->pDrmFormatModifierProperties[i].drmFormatModifierPlaneCount =
++            plane_count;
++         list2->pDrmFormatModifierProperties[i]
++            .drmFormatModifierTilingFeatures = features;
++      }
++   }
++}
++
++/* True if the limits are those of an image with optimal tiling. */
++bool
++vn_shadow_wants_optimal_tiling(
++   const struct vn_physical_device *physical_dev,
++   const VkPhysicalDeviceImageFormatInfo2 *info)
++{
++   if (!vn_shadow_is_enabled(physical_dev) ||
++       info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++       vk_format_get_plane_count(info->format) == 1 ||
++       (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT))
++      return false;
++
++   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier =
++      vk_find_struct_const(info->pNext,
++                           PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++   return modifier && modifier->drmFormatModifier == DRM_FORMAT_MOD_LINEAR;
++}
++
++void
++vn_shadow_device_init(struct vn_device *dev)
++{
++   struct vn_shadow_device *shadow = &dev->shadow;
++
++   shadow->virtgpu_fd = -1;
++   simple_mtx_init(&shadow->mutex, mtx_plain);
++   util_dynarray_init(&shadow->handles, NULL);
++
++   shadow->enabled = vn_shadow_is_enabled(dev->physical_device);
++   if (!shadow->enabled)
++      return;
++
++   /* The renderer's own fd has a Venus context, which cannot do transfers. */
++   for (unsigned i = 128; i < 136 && shadow->virtgpu_fd < 0; i++) {
++      char path[32], name[16] = "";
++      snprintf(path, sizeof(path), "/dev/dri/renderD%u", i);
++      int fd = open(path, O_RDWR | O_CLOEXEC);
++      if (fd < 0)
++         continue;
++      struct drm_version version = {
++         .name = name,
++         .name_len = sizeof(name) - 1,
++      };
++      if (!vn_shadow_ioctl(fd, DRM_IOCTL_VERSION, &version) &&
++          !strcmp(name, "virtio_gpu"))
++         shadow->virtgpu_fd = fd;
++      else
++         close(fd);
++   }
++}
++
++void
++vn_shadow_device_fini(struct vn_device *dev)
++{
++   if (dev->shadow.virtgpu_fd >= 0)
++      close(dev->shadow.virtgpu_fd);
++   util_dynarray_fini(&dev->shadow.handles);
++   simple_mtx_destroy(&dev->shadow.mutex);
++}
++
++/* Returns 0 if the dma-buf is not a virtio-gpu resource. */
++static uint32_t
++vn_shadow_handle_import(struct vn_device *dev, int dma_buf_fd)
++{
++   struct vn_shadow_device *shadow = &dev->shadow;
++   uint32_t handle = 0;
++
++   if (shadow->virtgpu_fd < 0)
++      return 0;
++
++   /* Importing a dma-buf twice returns the same handle, hence the refs. */
++   simple_mtx_lock(&shadow->mutex);
++   struct drm_prime_handle prime = { .fd = dma_buf_fd };
++   if (!vn_shadow_ioctl(shadow->virtgpu_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE,
++                        &prime)) {
++      handle = prime.handle;
++      bool found = false;
++      util_dynarray_foreach(&shadow->handles, struct vn_shadow_handle, it) {
++         if (it->handle == handle) {
++            it->refs++;
++            found = true;
++            break;
++         }
++      }
++      if (!found) {
++         struct vn_shadow_handle entry = { handle, 1 };
++         util_dynarray_append(&shadow->handles, struct vn_shadow_handle,
++                              entry);
++      }
++   }
++   simple_mtx_unlock(&shadow->mutex);
++
++   return handle;
++}
++
++static void
++vn_shadow_handle_release(struct vn_device *dev, uint32_t handle)
++{
++   struct vn_shadow_device *shadow = &dev->shadow;
++
++   if (!handle)
++      return;
++
++   simple_mtx_lock(&shadow->mutex);
++   util_dynarray_foreach(&shadow->handles, struct vn_shadow_handle, it) {
++      if (it->handle != handle)
++         continue;
++      if (--it->refs == 0) {
++         struct drm_gem_close gem_close = { .handle = handle };
++         vn_shadow_ioctl(shadow->virtgpu_fd, DRM_IOCTL_GEM_CLOSE, &gem_close);
++         *it = util_dynarray_pop(&shadow->handles, struct vn_shadow_handle);
++      }
++      break;
++   }
++   simple_mtx_unlock(&shadow->mutex);
++}
++
++void
++vn_shadow_buf_unref(struct vn_device *dev, struct vn_shadow_buf *buf)
++{
++   if (!buf || p_atomic_dec_return(&buf->refcount))
++      return;
++
++   munmap(buf->map, buf->size);
++   vn_shadow_handle_release(dev, buf->handle);
++   close(buf->fd);
++   vk_free(&dev->base.vk.alloc, buf);
++}
++
++VkResult
++vn_shadow_import_memory(struct vn_device *dev,
++                        struct vn_device_memory *mem,
++                        const VkMemoryAllocateInfo *alloc_info,
++                        int fd)
++{
++   const off_t size = lseek(fd, 0, SEEK_END);
++   lseek(fd, 0, SEEK_SET);
++   if (size <= 0 || (uint64_t)size < alloc_info->allocationSize)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   struct vn_shadow_buf *buf =
++      vk_zalloc(&dev->base.vk.alloc, sizeof(*buf), VN_DEFAULT_ALIGN,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!buf)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   buf->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (buf->map == MAP_FAILED) {
++      vk_free(&dev->base.vk.alloc, buf);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   /* The memory object still has to exist on the host. */
++   const VkMemoryAllocateInfo local_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = alloc_info->allocationSize,
++      .memoryTypeIndex = alloc_info->memoryTypeIndex,
++   };
++   VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
++   VkResult result =
++      vn_call_vkAllocateMemory(dev->primary_ring, vn_device_to_handle(dev),
++                               &local_info, NULL, &mem_handle);
++   if (result != VK_SUCCESS) {
++      munmap(buf->map, size);
++      vk_free(&dev->base.vk.alloc, buf);
++      return result;
++   }
++
++   /* A successful import takes ownership of the fd. */
++   buf->refcount = 1;
++   buf->fd = fd;
++   buf->size = size;
++   buf->handle = vn_shadow_handle_import(dev, fd);
++   mem->shadow_buf = buf;
++
++   return VK_SUCCESS;
++}
++
++VkResult
++vn_shadow_get_dma_buf_properties(struct vn_device *dev,
++                                 int fd,
++                                 uint64_t *out_alloc_size,
++                                 uint32_t *out_mem_type_bits)
++{
++   const VkPhysicalDeviceMemoryProperties *props =
++      &dev->physical_device->memory_properties;
++   const off_t size = lseek(fd, 0, SEEK_END);
++   lseek(fd, 0, SEEK_SET);
++   if (size <= 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   uint32_t bits = 0;
++   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
++      if (!(props->memoryTypes[i].propertyFlags &
++            (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT |
++             VK_MEMORY_PROPERTY_PROTECTED_BIT)))
++         bits |= 1u << i;
++   }
++
++   *out_alloc_size = size;
++   *out_mem_type_bits = bits;
++   return VK_SUCCESS;
++}
++
++const VkImageDrmFormatModifierExplicitCreateInfoEXT *
++vn_shadow_image_wanted(struct vn_device *dev, const VkImageCreateInfo *info)
++{
++   if (!dev->shadow.enabled ||
++       info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
++      return NULL;
++
++   const VkExternalMemoryImageCreateInfo *external_info =
++      vk_find_struct_const(info->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info =
++      vk_find_struct_const(info->pNext,
++                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++
++   if (!external_info || !external_info->handleTypes || !explicit_info ||
++       explicit_info->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
++       explicit_info->drmFormatModifierPlaneCount !=
++          vk_format_get_plane_count(info->format) ||
++       (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT) ||
++       info->imageType != VK_IMAGE_TYPE_2D || info->mipLevels != 1 ||
++       info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
++       vk_format_is_compressed(info->format) ||
++       vk_format_is_depth_or_stencil(info->format))
++      return NULL;
++
++   return explicit_info;
++}
++
++VkResult
++vn_shadow_image_create(
++   struct vn_device *dev,
++   const VkImageCreateInfo *info,
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info,
++   const VkAllocationCallbacks *alloc,
++   struct vn_image **out_img)
++{
++   VkImageCreateInfo local_info = *info;
++   VkImageFormatListCreateInfo local_list;
++
++   local_info.pNext = NULL;
++   local_info.tiling = VK_IMAGE_TILING_OPTIMAL;
++   local_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++   local_info.usage |=
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++
++   const VkImageFormatListCreateInfo *list =
++      vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
++   if (list && list->viewFormatCount) {
++      local_list = *list;
++      local_list.pNext = NULL;
++      local_info.pNext = &local_list;
++   }
++
++   struct vn_shadow_image *shadow =
++      vk_zalloc(&dev->base.vk.alloc, sizeof(*shadow), VN_DEFAULT_ALIGN,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!shadow)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   struct vn_image *img;
++   VkResult result = vn_image_create(dev, &local_info, alloc, &img);
++   if (result != VK_SUCCESS) {
++      vk_free(&dev->base.vk.alloc, shadow);
++      return result;
++   }
++
++   VkDeviceSize end = 0;
++   shadow->plane_count = explicit_info->drmFormatModifierPlaneCount;
++   for (uint32_t i = 0; i < shadow->plane_count; i++) {
++      const VkSubresourceLayout *layout = &explicit_info->pPlaneLayouts[i];
++      struct vn_shadow_plane *plane = &shadow->planes[i];
++
++      plane->width =
++         vk_format_get_plane_width(info->format, i, info->extent.width);
++      plane->height =
++         vk_format_get_plane_height(info->format, i, info->extent.height);
++      plane->block_size = vk_format_get_blocksize(
++         vk_format_get_plane_format(info->format, i));
++      plane->offset = layout->offset;
++      plane->row_pitch =
++         MAX2(layout->rowPitch, plane->width * plane->block_size);
++      plane->size = plane->row_pitch * plane->height;
++      plane->staging_offset = shadow->staging_size;
++
++      shadow->staging_size = align64(plane->staging_offset + plane->size, 256);
++      end = MAX2(end, plane->offset + plane->size);
++   }
++   shadow->size = end;
++   shadow->real_reqs = img->requirements[0].memory.memoryRequirements;
++
++   /* The caller sees the size of the dma-buf's layout. */
++   VkMemoryRequirements *reqs = &img->requirements[0].memory.memoryRequirements;
++   reqs->size = align64(shadow->size, 4096);
++   reqs->alignment = 4096;
++
++   img->shadow = shadow;
++   *out_img = img;
++   return VK_SUCCESS;
++}
++
++static uint32_t
++vn_shadow_find_memory_type(struct vn_device *dev,
++                           uint32_t type_bits,
++                           VkMemoryPropertyFlags flags)
++{
++   const VkPhysicalDeviceMemoryProperties *props =
++      &dev->physical_device->memory_properties;
++   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
++      if ((type_bits & (1u << i)) &&
++          (props->memoryTypes[i].propertyFlags & flags) == flags)
++         return i;
++   }
++   return UINT32_MAX;
++}
++
++static VkResult
++vn_shadow_image_create_staging(struct vn_device *dev,
++                               struct vn_shadow_image *shadow)
++{
++   VkDevice dev_handle = vn_device_to_handle(dev);
++   const VkBufferCreateInfo buf_info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = shadow->staging_size,
++      .usage =
++         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++   };
++   VkResult result =
++      vn_CreateBuffer(dev_handle, &buf_info, NULL, &shadow->staging);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkBufferMemoryRequirementsInfo2 reqs_info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
++      .buffer = shadow->staging,
++   };
++   VkMemoryRequirements2 reqs = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
++   };
++   vn_GetBufferMemoryRequirements2(dev_handle, &reqs_info, &reqs);
++
++   const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   const uint32_t type_bits = reqs.memoryRequirements.memoryTypeBits;
++   uint32_t type = vn_shadow_find_memory_type(
++      dev, type_bits, flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++   if (type == UINT32_MAX)
++      type = vn_shadow_find_memory_type(dev, type_bits, flags);
++   if (type == UINT32_MAX)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = reqs.memoryRequirements.size,
++      .memoryTypeIndex = type,
++   };
++   result =
++      vn_AllocateMemory(dev_handle, &alloc_info, NULL, &shadow->staging_memory);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkBindBufferMemoryInfo bind_info = {
++      .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
++      .buffer = shadow->staging,
++      .memory = shadow->staging_memory,
++   };
++   result = vn_BindBufferMemory2(dev_handle, 1, &bind_info);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkMemoryMapInfo map_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO,
++      .memory = shadow->staging_memory,
++      .size = VK_WHOLE_SIZE,
++   };
++   return vn_MapMemory2(dev_handle, &map_info, &shadow->staging_map);
++}
++
++VkResult
++vn_shadow_image_bind(struct vn_device *dev,
++                     struct vn_image *img,
++                     struct vn_device_memory *mem,
++                     VkDeviceSize offset)
++{
++   struct vn_shadow_image *shadow = img->shadow;
++   VkDevice dev_handle = vn_device_to_handle(dev);
++
++   const uint32_t type_bits = shadow->real_reqs.memoryTypeBits;
++   uint32_t type = vn_shadow_find_memory_type(
++      dev, type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++   if (type == UINT32_MAX)
++      type = ffs(type_bits) - 1;
++
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = shadow->real_reqs.size,
++      .memoryTypeIndex = type,
++   };
++   VkResult result =
++      vn_AllocateMemory(dev_handle, &alloc_info, NULL, &shadow->memory);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkBindImageMemoryInfo bind_info = {
++      .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++      .image = vn_image_to_handle(img),
++      .memory = shadow->memory,
++   };
++   vn_async_vkBindImageMemory2(dev->primary_ring, dev_handle, 1, &bind_info);
++
++   /* Not an import: nobody else sees the memory through a dma-buf we map. */
++   if (!mem->shadow_buf)
++      return VK_SUCCESS;
++
++   if (offset + shadow->size > mem->shadow_buf->size)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   result = vn_shadow_image_create_staging(dev, shadow);
++   if (result != VK_SUCCESS)
++      return result;
++
++   p_atomic_inc(&mem->shadow_buf->refcount);
++   shadow->buf = mem->shadow_buf;
++   shadow->buf_offset = offset;
++   return VK_SUCCESS;
++}
++
++void
++vn_shadow_image_fini(struct vn_device *dev, struct vn_image *img)
++{
++   struct vn_shadow_image *shadow = img->shadow;
++   VkDevice dev_handle = vn_device_to_handle(dev);
++
++   if (!shadow)
++      return;
++
++   vn_DestroyBuffer(dev_handle, shadow->staging, NULL);
++   vn_FreeMemory(dev_handle, shadow->staging_memory, NULL);
++   vn_FreeMemory(dev_handle, shadow->memory, NULL);
++   vn_shadow_buf_unref(dev, shadow->buf);
++   vk_free(&dev->base.vk.alloc, shadow);
++}
++
++static inline bool
++vn_shadow_is_external(uint32_t qfi)
++{
++   return qfi == VK_QUEUE_FAMILY_EXTERNAL || qfi == VK_QUEUE_FAMILY_FOREIGN_EXT;
++}
++
++enum vn_shadow_op {
++   VN_SHADOW_NONE,
++   VN_SHADOW_DROP,    /* ownership transfer that needs no copy */
++   VN_SHADOW_ACQUIRE,
++   VN_SHADOW_RELEASE,
++};
++
++static enum vn_shadow_op
++vn_shadow_barrier_op(VkImage image,
++                     VkImageLayout old_layout,
++                     uint32_t src_qfi,
++                     uint32_t dst_qfi)
++{
++   const struct vn_image *img = vn_image_from_handle(image);
++   if (!img || !img->shadow)
++      return VN_SHADOW_NONE;
++
++   struct vn_shadow_image *shadow = img->shadow;
++   const bool transfer = src_qfi != dst_qfi;
++
++   /* Nothing was written, so leave the dma-buf alone. */
++   if (transfer && vn_shadow_is_external(dst_qfi) &&
++       old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
++      return VN_SHADOW_DROP;
++
++   /* The first use of the image may discard its contents. With real shared
++    * memory they are still those of the dma-buf, and apps that release the
++    * image without drawing rely on that. A new host image has garbage instead
++    * (magenta with Metal), so fill it once.
++    */
++   if (shadow->buf && !shadow->filled &&
++       (old_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
++        (transfer && vn_shadow_is_external(src_qfi)))) {
++      shadow->filled = true;
++      return VN_SHADOW_ACQUIRE;
++   }
++
++   if (!transfer)
++      return VN_SHADOW_NONE;
++
++   if (vn_shadow_is_external(src_qfi)) {
++      return shadow->buf && old_layout != VK_IMAGE_LAYOUT_UNDEFINED
++                ? VN_SHADOW_ACQUIRE
++                : VN_SHADOW_DROP;
++   }
++   if (vn_shadow_is_external(dst_qfi))
++      return shadow->buf ? VN_SHADOW_RELEASE : VN_SHADOW_DROP;
++   return VN_SHADOW_NONE;
++}
++
++/* Copy between the image and its staging buffer. The image is left in the
++ * returned layout.
++ */
++static VkImageLayout
++vn_shadow_record_copy(VkCommandBuffer cmd_handle,
++                      VkImage image,
++                      VkImageLayout old_layout,
++                      bool release)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(cmd_handle);
++   struct vn_image *img = vn_image_from_handle(image);
++   const struct vn_shadow_image *shadow = img->shadow;
++   const VkImageLayout layout = release
++                                   ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
++                                   : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++   const VkImageMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++      .dstAccessMask =
++         release ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT,
++      .oldLayout = release ? old_layout : VK_IMAGE_LAYOUT_UNDEFINED,
++      .newLayout = layout,
++      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .image = image,
++      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++   };
++   vn_CmdPipelineBarrier(cmd_handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
++                         1, &barrier);
++
++   VkBufferImageCopy regions[ARRAY_SIZE(shadow->planes)];
++   for (uint32_t i = 0; i < shadow->plane_count; i++) {
++      const struct vn_shadow_plane *plane = &shadow->planes[i];
++      regions[i] = (VkBufferImageCopy){
++         .bufferOffset = plane->staging_offset,
++         .bufferRowLength = plane->row_pitch / plane->block_size,
++         .imageSubresource = { shadow->plane_count > 1
++                                  ? VK_IMAGE_ASPECT_PLANE_0_BIT << i
++                                  : VK_IMAGE_ASPECT_COLOR_BIT,
++                               0, 0, 1 },
++         .imageExtent = { plane->width, plane->height, 1 },
++      };
++   }
++   if (release) {
++      vn_CmdCopyImageToBuffer(cmd_handle, image, layout, shadow->staging,
++                              shadow->plane_count, regions);
++      const VkBufferMemoryBarrier host_barrier = {
++         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .buffer = shadow->staging,
++         .size = VK_WHOLE_SIZE,
++      };
++      vn_CmdPipelineBarrier(cmd_handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                            VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1,
++                            &host_barrier, 0, NULL);
++   } else {
++      vn_CmdCopyBufferToImage(cmd_handle, shadow->staging, image, layout,
++                              shadow->plane_count, regions);
++   }
++
++   if (!cmd->builder.shadow_transfers.mem_ctx &&
++       !cmd->builder.shadow_transfers.data)
++      util_dynarray_init(&cmd->builder.shadow_transfers, NULL);
++   const struct vn_shadow_transfer transfer = { img, release };
++   util_dynarray_append(&cmd->builder.shadow_transfers,
++                        struct vn_shadow_transfer, transfer);
++
++   return layout;
++}
++
++const VkImageMemoryBarrier *
++vn_shadow_fix_barriers(VkCommandBuffer cmd,
++                       const VkImageMemoryBarrier *barriers,
++                       uint32_t count,
++                       VkPipelineStageFlags *src_stage_mask,
++                       void **out_tmp)
++{
++   VkImageMemoryBarrier *tmp = NULL;
++   *out_tmp = NULL;
++
++   for (uint32_t i = 0; i < count; i++) {
++      const enum vn_shadow_op op = vn_shadow_barrier_op(
++         barriers[i].image, barriers[i].oldLayout,
++         barriers[i].srcQueueFamilyIndex, barriers[i].dstQueueFamilyIndex);
++      if (op == VN_SHADOW_NONE)
++         continue;
++
++      if (!tmp) {
++         tmp = malloc(count * sizeof(*tmp));
++         if (!tmp) {
++            vn_command_buffer_from_handle(cmd)->base.vk.state =
++               MESA_VK_COMMAND_BUFFER_STATE_INVALID;
++            return barriers;
++         }
++         memcpy(tmp, barriers, count * sizeof(*tmp));
++      }
++
++      tmp[i].pNext = NULL;
++      tmp[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      tmp[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      if (op != VN_SHADOW_DROP) {
++         tmp[i].oldLayout =
++            vn_shadow_record_copy(cmd, tmp[i].image, tmp[i].oldLayout,
++                                  op == VN_SHADOW_RELEASE);
++         tmp[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++         *src_stage_mask |= VK_PIPELINE_STAGE_TRANSFER_BIT;
++      }
++   }
++
++   *out_tmp = tmp;
++   return tmp ? tmp : barriers;
++}
++
++const VkDependencyInfo *
++vn_shadow_fix_dependency_info(VkCommandBuffer cmd,
++                              const VkDependencyInfo *dep_info,
++                              VkDependencyInfo *local_info,
++                              void **out_tmp)
++{
++   const uint32_t count = dep_info->imageMemoryBarrierCount;
++   VkImageMemoryBarrier2 *tmp = NULL;
++   *out_tmp = NULL;
++
++   for (uint32_t i = 0; i < count; i++) {
++      const VkImageMemoryBarrier2 *barrier = &dep_info->pImageMemoryBarriers[i];
++      const enum vn_shadow_op op = vn_shadow_barrier_op(
++         barrier->image, barrier->oldLayout, barrier->srcQueueFamilyIndex,
++         barrier->dstQueueFamilyIndex);
++      if (op == VN_SHADOW_NONE)
++         continue;
++
++      if (!tmp) {
++         tmp = malloc(count * sizeof(*tmp));
++         if (!tmp) {
++            vn_command_buffer_from_handle(cmd)->base.vk.state =
++               MESA_VK_COMMAND_BUFFER_STATE_INVALID;
++            return dep_info;
++         }
++         memcpy(tmp, dep_info->pImageMemoryBarriers, count * sizeof(*tmp));
++      }
++
++      tmp[i].pNext = NULL;
++      tmp[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      tmp[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      if (op != VN_SHADOW_DROP) {
++         tmp[i].oldLayout =
++            vn_shadow_record_copy(cmd, tmp[i].image, tmp[i].oldLayout,
++                                  op == VN_SHADOW_RELEASE);
++         tmp[i].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++         tmp[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++      }
++   }
++
++   if (!tmp)
++      return dep_info;
++
++   *local_info = *dep_info;
++   local_info->pImageMemoryBarriers = tmp;
++   *out_tmp = tmp;
++   return local_info;
++}
++
++bool
++vn_shadow_cmd_has_transfer(VkCommandBuffer cmd_handle, bool release)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(cmd_handle);
++   util_dynarray_foreach(&cmd->builder.shadow_transfers,
++                         struct vn_shadow_transfer, it) {
++      if (it->release == release)
++         return true;
++   }
++   return false;
++}
++
++static void
++vn_shadow_upload(struct vn_device *dev, const struct vn_image *img)
++{
++   struct drm_virtgpu_3d_transfer_to_host transfer = {
++      .bo_handle = img->shadow->buf->handle,
++      .box = {
++         .w = img->base.vk.extent.width,
++         .h = img->base.vk.extent.height,
++         .d = 1,
++      },
++   };
++   if (vn_shadow_ioctl(dev->shadow.virtgpu_fd, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,
++                       &transfer))
++      vn_log(dev->instance, "shadow upload failed: %s", strerror(errno));
++}
++
++bool
++vn_shadow_cmd_sync(struct vn_device *dev,
++                   VkCommandBuffer cmd_handle,
++                   bool release)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(cmd_handle);
++   bool any = false;
++
++   util_dynarray_foreach(&cmd->builder.shadow_transfers,
++                         struct vn_shadow_transfer, it) {
++      if (it->release != release)
++         continue;
++      any = true;
++
++      const struct vn_shadow_image *shadow = it->img->shadow;
++      for (uint32_t i = 0; i < shadow->plane_count; i++) {
++         const struct vn_shadow_plane *plane = &shadow->planes[i];
++         void *ptr =
++            (char *)shadow->buf->map + shadow->buf_offset + plane->offset;
++         void *staging = (char *)shadow->staging_map + plane->staging_offset;
++         if (release)
++            memcpy(ptr, staging, plane->size);
++         else
++            memcpy(staging, ptr, plane->size);
++      }
++
++      /* The host's copy starts at offset 0. */
++      if (release && shadow->buf->handle && shadow->buf_offset == 0 &&
++          shadow->planes[0].offset == 0)
++         vn_shadow_upload(dev, it->img);
++   }
++
++   return any;
++}
+diff -Nur a/src/virtio/vulkan/vn_shadow.h b/src/virtio/vulkan/vn_shadow.h
+--- a/src/virtio/vulkan/vn_shadow.h
++++ b/src/virtio/vulkan/vn_shadow.h
+@@ -0,0 +1,165 @@
++/*
++ * Copyright 2026 Jerit3787
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VN_SHADOW_H
++#define VN_SHADOW_H
++
++#include "vn_common.h"
++
++/*
++ * Importing dma-bufs when the host has none, such as macOS with MoltenVK.
++ *
++ * The host cannot give the memory behind a dma-buf to Vulkan, so an image that
++ * is created for an imported dma-buf gets private host memory instead (the
++ * shadow). Its contents move with the queue family ownership transfers that
++ * Vulkan already requires for external images:
++ *
++ * - acquire from EXTERNAL/FOREIGN: dma-buf -> staging buffer (CPU, before the
++ *   submit) -> image (GPU)
++ * - release to EXTERNAL/FOREIGN: image -> staging buffer (GPU) -> dma-buf
++ *   (CPU, after the submit), followed by VIRTGPU_TRANSFER_TO_HOST so that the
++ *   host's copy of a virtio-gpu resource is updated too
++ *
++ * - first use, even if it discards the contents: like acquire, so that the image
++ *   never starts with garbage
++ *
++ * Submits that involve such transfers wait for the queue to become idle.
++ *
++ * Limits: linear, single-level 2D color images created with
++ * VkImageDrmFormatModifierExplicitCreateInfoEXT, whose planes (YUV) are all in
++ * one dma-buf. Buffers bound to imported
++ * memory do not see the dma-buf. Contents that only the host has written are
++ * not read back.
++ */
++
++struct vn_shadow_device {
++   bool enabled;
++   int virtgpu_fd;
++   simple_mtx_t mutex;
++   struct util_dynarray handles;
++};
++
++/* An imported dma-buf, shared by the memory object and the images bound to it. */
++struct vn_shadow_buf {
++   uint32_t refcount;
++   int fd;
++   void *map;
++   uint64_t size;
++   uint32_t handle; /* 0 if this is not a virtio-gpu resource */
++};
++
++struct vn_shadow_plane {
++   uint32_t width;
++   uint32_t height;
++   uint32_t block_size;
++   VkDeviceSize offset; /* from the start of the image's memory */
++   VkDeviceSize row_pitch;
++   VkDeviceSize size;
++   VkDeviceSize staging_offset;
++};
++
++struct vn_shadow_image {
++   VkMemoryRequirements real_reqs;
++   VkDeviceSize size;
++   VkDeviceSize staging_size;
++   uint32_t plane_count;
++   struct vn_shadow_plane planes[3];
++
++   VkDeviceMemory memory;
++   VkBuffer staging;
++   VkDeviceMemory staging_memory;
++   void *staging_map;
++
++   struct vn_shadow_buf *buf;
++   VkDeviceSize buf_offset;
++
++   /* The image has got the dma-buf's contents once. */
++   bool filled;
++};
++
++/* A transfer recorded into a command buffer. */
++struct vn_shadow_transfer {
++   struct vn_image *img;
++   bool release;
++};
++
++void
++vn_shadow_fix_format_properties(const struct vn_physical_device *physical_dev,
++                                VkFormat format,
++                                VkFormatProperties2 *props);
++
++bool
++vn_shadow_wants_optimal_tiling(
++   const struct vn_physical_device *physical_dev,
++   const VkPhysicalDeviceImageFormatInfo2 *info);
++
++void
++vn_shadow_device_init(struct vn_device *dev);
++
++void
++vn_shadow_device_fini(struct vn_device *dev);
++
++VkResult
++vn_shadow_import_memory(struct vn_device *dev,
++                        struct vn_device_memory *mem,
++                        const VkMemoryAllocateInfo *alloc_info,
++                        int fd);
++
++void
++vn_shadow_buf_unref(struct vn_device *dev, struct vn_shadow_buf *buf);
++
++VkResult
++vn_shadow_get_dma_buf_properties(struct vn_device *dev,
++                                 int fd,
++                                 uint64_t *out_alloc_size,
++                                 uint32_t *out_mem_type_bits);
++
++/* Returns NULL if the image needs no shadow. */
++const VkImageDrmFormatModifierExplicitCreateInfoEXT *
++vn_shadow_image_wanted(struct vn_device *dev, const VkImageCreateInfo *info);
++
++VkResult
++vn_shadow_image_create(
++   struct vn_device *dev,
++   const VkImageCreateInfo *info,
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info,
++   const VkAllocationCallbacks *alloc,
++   struct vn_image **out_img);
++
++VkResult
++vn_shadow_image_bind(struct vn_device *dev,
++                     struct vn_image *img,
++                     struct vn_device_memory *mem,
++                     VkDeviceSize offset);
++
++void
++vn_shadow_image_fini(struct vn_device *dev, struct vn_image *img);
++
++/* These emit the copies and return barriers without the ownership transfer. The
++ * result is *out_tmp if anything changed, to be freed after recording.
++ */
++const VkImageMemoryBarrier *
++vn_shadow_fix_barriers(VkCommandBuffer cmd,
++                       const VkImageMemoryBarrier *barriers,
++                       uint32_t count,
++                       VkPipelineStageFlags *src_stage_mask,
++                       void **out_tmp);
++
++const VkDependencyInfo *
++vn_shadow_fix_dependency_info(VkCommandBuffer cmd,
++                              const VkDependencyInfo *dep_info,
++                              VkDependencyInfo *local_info,
++                              void **out_tmp);
++
++/* Copy the dma-bufs acquired (release = false) or released by a command buffer.
++ * Returns whether there was any.
++ */
++bool
++vn_shadow_cmd_sync(struct vn_device *dev, VkCommandBuffer cmd, bool release);
++
++bool
++vn_shadow_cmd_has_transfer(VkCommandBuffer cmd, bool release);
++
++#endif /* VN_SHADOW_H */

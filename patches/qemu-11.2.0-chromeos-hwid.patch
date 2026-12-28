@@ -1,0 +1,73 @@
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 0b11f7e..bdb4aeb 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -446,6 +446,13 @@ static void create_fdt(VirtMachineState *vms)
+ 
+     qemu_fdt_add_subnode(fdt, "/aliases");
+ 
++    /* Where ChromeOS's crossystem looks for the ID that Chromebook firmware sets */
++    if (vms->chromeos_hwid) {
++        qemu_fdt_add_path(fdt, "/firmware/chromeos");
++        qemu_fdt_setprop_string(fdt, "/firmware/chromeos", "hardware-id",
++                                vms->chromeos_hwid);
++    }
++
+     /* Clock node, for the benefit of the UART. The kernel device tree
+      * binding documentation claims the PL011 node clock properties are
+      * optional but in practice if you omit them the kernel refuses to
+@@ -3529,6 +3536,20 @@ static void virt_set_dtb_randomness(Object *obj, bool value, Error **errp)
+     vms->dtb_randomness = value;
+ }
+ 
++static char *virt_get_chromeos_hwid(Object *obj, Error **errp)
++{
++    return g_strdup(VIRT_MACHINE(obj)->chromeos_hwid);
++}
++
++static void virt_set_chromeos_hwid(Object *obj, const char *value,
++                                   Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++
++    g_free(vms->chromeos_hwid);
++    vms->chromeos_hwid = g_strdup(value);
++}
++
+ static char *virt_get_oem_id(Object *obj, Error **errp)
+ {
+     VirtMachineState *vms = VIRT_MACHINE(obj);
+@@ -4342,6 +4363,13 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
+     object_class_property_set_description(oc, "dtb-kaslr-seed",
+                                           "Deprecated synonym of dtb-randomness");
+ 
++    object_class_property_add_str(oc, "x-chromeos-hwid",
++                                  virt_get_chromeos_hwid,
++                                  virt_set_chromeos_hwid);
++    object_class_property_set_description(oc, "x-chromeos-hwid",
++                                          "Hardware ID that ChromeOS reads "
++                                          "from the device tree");
++
+     object_class_property_add_str(oc, "x-oem-id",
+                                   virt_get_oem_id,
+                                   virt_set_oem_id);
+@@ -4427,6 +4455,7 @@ static void virt_instance_finalize(Object *obj)
+         }
+     }
+     g_free(vms->oem_id);
++    g_free(vms->chromeos_hwid);
+     g_free(vms->oem_table_id);
+     g_ptr_array_free(vms->smmuv3_devices, TRUE);
+ }
+diff --git a/include/hw/arm/virt.h b/include/hw/arm/virt.h
+index 22e66d1..844ca65 100644
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -203,6 +203,7 @@ struct VirtMachineState {
+     Notifier generic_error_notifier;
+     PCIBus *bus;
+     char *oem_id;
++    char *chromeos_hwid;
+     char *oem_table_id;
+     bool ns_el2_virt_timer_irq;
+     CXLState cxl_devices_state;

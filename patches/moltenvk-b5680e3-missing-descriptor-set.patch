@@ -1,0 +1,62 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+index fccf577..54bb353 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+@@ -205,7 +205,7 @@ struct MVKUseResourceHelper {
+  */
+ struct MVKVulkanCommonEncoderState {
+ 	MVKPipelineLayout* _layout = nullptr;
+-	MVKDescriptorSet* _descriptorSets[kMVKMaxDescriptorSetCount];
++	MVKDescriptorSet* _descriptorSets[kMVKMaxDescriptorSetCount] = {};
+ 	MVKDescriptorSet _pushDescriptor = {};
+ 	MVKSmallVector<uint8_t, 16> _pushDescData;
+ 	void ensurePushDescriptorSize(uint32_t size);
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 6e4535b..1cbd8b0 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -670,6 +670,8 @@ static void executeBindOps(id<MTLCommandEncoder> encoder,
+ 	bool didUseResource = false;
+ 	for (const MVKDescriptorBindOperation& op : ops) {
+ 		MVKDescriptorSet* set = common._descriptorSets[op.set];
++		if (!set)
++			continue;
+ 		uint32_t target = op.target;
+ 		MVKDescriptorSetLayout* setLayout = common._layout->getDescriptorSetLayout(op.set);
+ 		const MVKDescriptorBinding& binding = setLayout->bindings()[op.bindingIdx];
+@@ -747,6 +749,21 @@ static MVKResourceUsageStages combineStages(MVKResourceUsageStages a, MVKResourc
+ 	return MVKResourceUsageStages::All;
+ }
+ 
++static void logMissingDescriptorSet(MVKCommandEncoder& mvkEncoder, const MVKVulkanCommonEncoderState& common, const MVKPipelineStageResourceInfo& resources, MVKShaderStage stage, size_t idx) {
++	static std::atomic<uint32_t> count = 0;
++	uint32_t n = count++;
++	if (n >= 20 && n % 1000)
++		return;
++	uint32_t bound = 0;
++	for (uint32_t i = 0; i < kMVKMaxDescriptorSetCount; i++)
++		bound |= (common._descriptorSets[i] != nullptr) << i;
++	MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
++	mvkEncoder.reportMessage(MVK_CONFIG_LOG_LEVEL_WARNING, "Draw %u without descriptor set %zu: stage %d, layout %p has %zu bindings, bound sets 0x%x, push set %d.",
++		n, idx, (int)stage, layout, layout ? (size_t)layout->bindings().size() : 0, bound, common._layout->hasPushDescriptor() ? (int)common._layout->pushDescriptor() : -1);
++	if (layout) for (const auto& b : layout->bindings())
++		mvkEncoder.reportMessage(MVK_CONFIG_LOG_LEVEL_WARNING, "  binding %u: type %d, count %u, stages 0x%x", b.binding, (int)b.descriptorType, b.descriptorCount, (unsigned)b.stageFlags);
++}
++
+ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+                                MVKCommandEncoder& mvkEncoder,
+                                const MVKVulkanCommonEncoderState& common,
+@@ -764,6 +781,13 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+ 	for (size_t idx : setsNeeded) {
+ 		MVKDescriptorSet* set = common._descriptorSets[idx];
+ 		const MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
++		if (!set) {
++			// Don't crash if the app draws without binding a set that the pipeline uses.
++			// Leave the set marked as missing, so that it's picked up once the app binds it.
++			exists.descriptorSetData.clear(idx);
++			logMissingDescriptorSet(mvkEncoder, common, resources, vkStage, idx);
++			continue;
++		}
+ 		bindings.descriptorSetResourceUse[idx].resizeAndClear(layout->bindings().size());
+ 		bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+ 	}

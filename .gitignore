@@ -11,3 +11,5 @@
 *.png
 __pycache__/
 .DS_Store
+/tpm/cros-tpm
+*.dSYM/

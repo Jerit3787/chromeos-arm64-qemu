@@ -1,0 +1,3 @@
+#!/bin/bash
+# nb cpus mb threads [extra crosvm args]
+c=$1; m=$2; t=$3; shift 3; rm -f /tmp/nbs; timeout 30 crosvm run --disable-sandbox --cpus $c --mem $((m*13/10+200)) "$@" --serial type=file,path=/tmp/nbs,hardware=serial,num=1,console=true,earlycon=true -i /tmp/ir.cpio -p "panic=-1 quiet loglevel=3 softlockup_panic=0 nbmb=$m nbthr=$t nbsec=1" /opt/google/vms/android/vmlinux >/tmp/nbo 2>&1; echo "rc $? $(grep -a NB /tmp/nbs | tr -d "\r" || tail -2 /tmp/nbo)"

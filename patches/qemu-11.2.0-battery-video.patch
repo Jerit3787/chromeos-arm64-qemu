@@ -1,0 +1,1963 @@
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -34,6 +34,7 @@
+ #include "qemu/option.h"
+ #include "qemu/target-info.h"
+ #include "monitor/qdev.h"
++#include "hw/misc/goldfish-battery.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/arm/boot.h"
+ #include "hw/arm/virt.h"
+@@ -4201,6 +4202,7 @@
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_UEFI_VARS_SYSBUS);
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_ARM_SMMUV3);
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_WDT_SBSA);
++    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_GOLDFISH_BATTERY);
+ #ifdef CONFIG_TPM
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_TPM_TIS_SYSBUS);
+ #endif
+--- a/hw/char/mac-video-dec.c
++++ b/hw/char/mac-video-dec.c
+@@ -0,0 +1,1062 @@
++/*
++ * Video decoding with the Mac's VideoToolbox
++ *
++ * VideoToolbox returns pictures in decoding order and leaves reordering to the caller, which normally
++ * has timestamps from a container. A guest only sends the bare stream, so this works out the display
++ * order (picture order count) from the stream's headers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "mac-video-dec.h"
++#include <glib.h>
++#include <string.h>
++#include <VideoToolbox/VideoToolbox.h>
++
++#define MAX_REORDER 16
++#define MAX_ERRORS 30
++#define MAX_DIM 8192
++
++typedef struct {
++    const uint8_t *p;
++    size_t bits, pos;
++    bool overrun;
++} Bits;
++
++typedef struct {
++    bool valid;
++    GBytes *nal;
++    /* H.264 */
++    uint8_t frame_num_bits, poc_type, poc_lsb_bits;
++    bool separate_planes, frame_mbs_only;
++    /* both */
++    uint8_t reorder;
++} Sps;
++
++typedef struct {
++    bool valid;
++    GBytes *nal;
++    uint8_t sps_id;
++    /* HEVC */
++    uint8_t extra_slice_bits;
++    bool output_flag_present, dependent_slices;
++} Pps;
++
++typedef struct {
++    CVPixelBufferRef pic;
++    int32_t id;
++    int64_t poc;
++} Held;
++
++struct MacVideoDec {
++    MvdCodec codec;
++    MvdOutput output;
++    void *opaque;
++
++    VTDecompressionSessionRef vt;
++    CMVideoFormatDescriptionRef fmt;
++    bool need_key;
++    int errors;
++
++    Sps sps[32];
++    Pps pps[256];
++    GBytes *vps[16];
++    int cur_sps, cur_pps;
++    int32_t prev_msb, prev_lsb;
++
++    /* VP9 */
++    int width, height;
++    uint8_t vpcc[4];
++    GByteArray *hidden; /* frames that aren't shown, to go with the next one that is */
++    GArray *hidden_sizes;
++
++    Held held[MAX_REORDER + 1];
++    int num_held;
++
++    /* the picture that is being decoded */
++    CVPixelBufferRef got;
++    OSStatus got_status;
++};
++
++/* Bit reader */
++
++static uint32_t get_bits(Bits *b, int n)
++{
++    uint32_t v = 0;
++
++    while (n--) {
++        if (b->pos >= b->bits) {
++            b->overrun = true;
++            return 0;
++        }
++        v = v << 1 | (b->p[b->pos >> 3] >> (7 - (b->pos & 7)) & 1);
++        b->pos++;
++    }
++    return v;
++}
++
++static uint32_t get_ue(Bits *b)
++{
++    int zeros = 0;
++
++    while (!get_bits(b, 1)) {
++        if (b->overrun || ++zeros > 31) {
++            b->overrun = true;
++            return 0;
++        }
++    }
++    return (zeros ? (1u << zeros) - 1 + get_bits(b, zeros) : 0);
++}
++
++/* For MIN(), which would read twice */
++static uint32_t get_ue_max(Bits *b, uint32_t max)
++{
++    uint32_t v = get_ue(b);
++
++    return MIN(v, max);
++}
++
++static int32_t get_se(Bits *b)
++{
++    uint32_t v = get_ue(b);
++
++    return v & 1 ? (int32_t)(v / 2) + 1 : -(int32_t)(v / 2);
++}
++
++/* Copy up to @max bytes of a NAL unit without its emulation prevention bytes. */
++static size_t unescape(uint8_t *out, size_t max, const uint8_t *p, size_t len)
++{
++    size_t n = 0;
++    int zeros = 0;
++
++    for (size_t i = 0; i < len && n < max; i++) {
++        if (zeros >= 2 && p[i] == 3) {
++            zeros = 0;
++            continue;
++        }
++        zeros = p[i] ? 0 : zeros + 1;
++        out[n++] = p[i];
++    }
++    return n;
++}
++
++/* Parameter sets */
++
++static void set_nal(GBytes **slot, const uint8_t *p, size_t len, bool *changed)
++{
++    GBytes *n = g_bytes_new(p, len);
++
++    if (*slot && g_bytes_equal(*slot, n)) {
++        g_bytes_unref(n);
++        return;
++    }
++    if (*slot) {
++        g_bytes_unref(*slot);
++    }
++    *slot = n;
++    *changed = true;
++}
++
++static void skip_scaling_list(Bits *b, int size)
++{
++    int last = 8, next = 8;
++
++    for (int i = 0; i < size && !b->overrun; i++) {
++        if (next) {
++            next = (last + get_se(b)) & 255;
++        }
++        last = next ? next : last;
++    }
++}
++
++static void skip_hrd(Bits *b)
++{
++    uint32_t cnt = get_ue(b) + 1;
++
++    get_bits(b, 8);
++    for (uint32_t i = 0; i < cnt && !b->overrun; i++) {
++        get_ue(b);
++        get_ue(b);
++        get_bits(b, 1);
++    }
++    get_bits(b, 20);
++}
++
++/* Table A-1: the most frames of this size that a decoder of this level has to hold */
++static int h264_max_dpb(int level, bool constraint3, uint32_t mbs)
++{
++    static const struct { uint8_t level; uint32_t mbs; } t[] = {
++        { 10, 396 }, { 11, 900 }, { 12, 2376 }, { 13, 2376 }, { 20, 2376 }, { 21, 4752 }, { 22, 8100 },
++        { 30, 8100 }, { 31, 18000 }, { 32, 20480 }, { 40, 32768 }, { 41, 32768 }, { 42, 34816 },
++        { 50, 110400 }, { 51, 184320 }, { 52, 184320 }, { 60, 696320 }, { 61, 696320 }, { 62, 696320 },
++    };
++
++    if (level == 11 && constraint3) {
++        level = 10; /* 1b */
++    }
++    for (size_t i = 0; i < G_N_ELEMENTS(t); i++) {
++        if (t[i].level >= level) {
++            return MIN(t[i].mbs / MAX(mbs, 1u), MAX_REORDER);
++        }
++    }
++    return MAX_REORDER;
++}
++
++static void h264_sps(MacVideoDec *d, const uint8_t *nal, size_t len)
++{
++    uint8_t rbsp[1024];
++    Bits b = { rbsp, 8 * unescape(rbsp, sizeof(rbsp), nal, len) };
++    int profile, constraints, level, chroma = 1;
++    uint32_t id, w, h;
++    Sps s = { 0 };
++    bool changed = false;
++
++    get_bits(&b, 8);
++    profile = get_bits(&b, 8);
++    constraints = get_bits(&b, 8);
++    level = get_bits(&b, 8);
++    id = get_ue(&b);
++    if (b.overrun || id > 31) {
++        return;
++    }
++    switch (profile) {
++    case 100: case 110: case 122: case 244: case 44: case 83: case 86: case 118: case 128: case 138:
++        chroma = get_ue(&b);
++        if (chroma == 3) {
++            s.separate_planes = get_bits(&b, 1);
++        }
++        get_ue(&b);
++        get_ue(&b);
++        get_bits(&b, 1);
++        if (get_bits(&b, 1)) {
++            for (int i = 0; i < (chroma == 3 ? 12 : 8); i++) {
++                if (get_bits(&b, 1)) {
++                    skip_scaling_list(&b, i < 6 ? 16 : 64);
++                }
++            }
++        }
++    }
++    s.frame_num_bits = get_ue_max(&b, 12) + 4;
++    s.poc_type = get_ue_max(&b, 255);
++    if (s.poc_type == 0) {
++        s.poc_lsb_bits = get_ue_max(&b, 12) + 4;
++    } else if (s.poc_type == 1) {
++        uint32_t n;
++
++        get_bits(&b, 1);
++        get_se(&b);
++        get_se(&b);
++        n = get_ue(&b);
++        for (uint32_t i = 0; i < n && !b.overrun; i++) {
++            get_se(&b);
++        }
++    }
++    get_ue(&b);
++    get_bits(&b, 1);
++    w = get_ue(&b) + 1;
++    h = get_ue(&b) + 1;
++    s.frame_mbs_only = get_bits(&b, 1);
++    if (!s.frame_mbs_only) {
++        get_bits(&b, 1);
++        h *= 2;
++    }
++    get_bits(&b, 1);
++    if (get_bits(&b, 1)) { /* cropping */
++        for (int i = 0; i < 4; i++) {
++            get_ue(&b);
++        }
++    }
++    if (b.overrun || w > MAX_DIM / 16 || h > MAX_DIM / 16) {
++        return;
++    }
++    s.reorder = h264_max_dpb(level, constraints & 0x10, w * h);
++    /* Baseline has no B frames, and the intra-only profiles have constraint_set3 set. */
++    if (profile == 66 || s.poc_type != 0 ||
++        ((constraints & 0x10) && (profile == 100 || profile == 110 || profile == 122 || profile == 244 ||
++                                  profile == 44))) {
++        s.reorder = 0;
++    }
++    if (get_bits(&b, 1)) { /* VUI */
++        bool nal_hrd, vcl_hrd;
++
++        if (get_bits(&b, 1) && get_bits(&b, 8) == 255) {
++            get_bits(&b, 32);
++        }
++        if (get_bits(&b, 1)) {
++            get_bits(&b, 1);
++        }
++        if (get_bits(&b, 1)) {
++            get_bits(&b, 4);
++            if (get_bits(&b, 1)) {
++                get_bits(&b, 24);
++            }
++        }
++        if (get_bits(&b, 1)) {
++            get_ue(&b);
++            get_ue(&b);
++        }
++        if (get_bits(&b, 1)) {
++            get_bits(&b, 32);
++            get_bits(&b, 32);
++            get_bits(&b, 1);
++        }
++        nal_hrd = get_bits(&b, 1);
++        if (nal_hrd) {
++            skip_hrd(&b);
++        }
++        vcl_hrd = get_bits(&b, 1);
++        if (vcl_hrd) {
++            skip_hrd(&b);
++        }
++        if (nal_hrd || vcl_hrd) {
++            get_bits(&b, 1);
++        }
++        get_bits(&b, 1);
++        if (get_bits(&b, 1)) { /* bitstream restrictions */
++            uint32_t reorder;
++
++            get_bits(&b, 1);
++            for (int i = 0; i < 4; i++) {
++                get_ue(&b);
++            }
++            reorder = get_ue(&b);
++            if (!b.overrun) {
++                s.reorder = MIN(reorder, MAX_REORDER);
++            }
++        }
++    }
++    s.valid = true;
++    s.nal = d->sps[id].nal;
++    set_nal(&s.nal, nal, len, &changed);
++    if (changed && (int)id == d->cur_sps) {
++        d->cur_sps = -1;
++    }
++    d->sps[id] = s;
++}
++
++static void h264_pps(MacVideoDec *d, const uint8_t *nal, size_t len)
++{
++    uint8_t rbsp[64];
++    Bits b = { rbsp, 8 * unescape(rbsp, sizeof(rbsp), nal, len) };
++    uint32_t id, sps;
++    bool changed = false;
++
++    get_bits(&b, 8);
++    id = get_ue(&b);
++    sps = get_ue(&b);
++    if (b.overrun || id > 255 || sps > 31) {
++        return;
++    }
++    d->pps[id].valid = true;
++    d->pps[id].sps_id = sps;
++    set_nal(&d->pps[id].nal, nal, len, &changed);
++    if (changed && (int)id == d->cur_pps) {
++        d->cur_pps = -1;
++    }
++}
++
++static void hevc_sps(MacVideoDec *d, const uint8_t *nal, size_t len)
++{
++    uint8_t rbsp[1024];
++    Bits b = { rbsp, 8 * unescape(rbsp, sizeof(rbsp), nal, len) };
++    int sub_layers, chroma;
++    bool prof[8], lev[8], changed = false;
++    uint32_t id;
++    Sps s = { 0 };
++
++    get_bits(&b, 16 + 4);
++    sub_layers = get_bits(&b, 3);
++    get_bits(&b, 1);
++    get_bits(&b, 32);
++    get_bits(&b, 32);
++    get_bits(&b, 32); /* general profile, tier and level */
++    for (int i = 0; i < sub_layers; i++) {
++        prof[i] = get_bits(&b, 1);
++        lev[i] = get_bits(&b, 1);
++    }
++    for (int i = sub_layers; sub_layers && i < 8; i++) {
++        get_bits(&b, 2);
++    }
++    for (int i = 0; i < sub_layers; i++) {
++        if (prof[i]) {
++            get_bits(&b, 32);
++            get_bits(&b, 32);
++            get_bits(&b, 24);
++        }
++        if (lev[i]) {
++            get_bits(&b, 8);
++        }
++    }
++    id = get_ue(&b);
++    chroma = get_ue(&b);
++    if (chroma == 3) {
++        s.separate_planes = get_bits(&b, 1);
++    }
++    get_ue(&b);
++    get_ue(&b);
++    if (get_bits(&b, 1)) {
++        for (int i = 0; i < 4; i++) {
++            get_ue(&b);
++        }
++    }
++    get_ue(&b);
++    get_ue(&b);
++    s.poc_lsb_bits = get_ue_max(&b, 12) + 4;
++    for (int i = get_bits(&b, 1) ? 0 : sub_layers; i <= sub_layers; i++) {
++        get_ue(&b);
++        s.reorder = get_ue_max(&b, MAX_REORDER);
++        get_ue(&b);
++    }
++    if (b.overrun || id > 15) {
++        return;
++    }
++    s.valid = true;
++    s.nal = d->sps[id].nal;
++    set_nal(&s.nal, nal, len, &changed);
++    if (changed && (int)id == d->cur_sps) {
++        d->cur_sps = -1;
++    }
++    d->sps[id] = s;
++}
++
++static void hevc_pps(MacVideoDec *d, const uint8_t *nal, size_t len)
++{
++    uint8_t rbsp[64];
++    Bits b = { rbsp, 8 * unescape(rbsp, sizeof(rbsp), nal, len) };
++    uint32_t id, sps;
++    bool changed = false;
++    Pps *p;
++
++    get_bits(&b, 16);
++    id = get_ue(&b);
++    sps = get_ue(&b);
++    if (b.overrun || id > 63 || sps > 15) {
++        return;
++    }
++    p = &d->pps[id];
++    p->valid = true;
++    p->sps_id = sps;
++    p->dependent_slices = get_bits(&b, 1);
++    p->output_flag_present = get_bits(&b, 1);
++    p->extra_slice_bits = get_bits(&b, 3);
++    set_nal(&p->nal, nal, len, &changed);
++    if (changed && (int)id == d->cur_pps) {
++        d->cur_pps = -1;
++    }
++}
++
++/* Output and reordering */
++
++static void output_first(MacVideoDec *d)
++{
++    int min = 0;
++
++    for (int i = 1; i < d->num_held; i++) {
++        if (d->held[i].poc < d->held[min].poc) {
++            min = i;
++        }
++    }
++    d->output(d->opaque, d->held[min].id, d->held[min].pic);
++    CVPixelBufferRelease(d->held[min].pic);
++    memmove(&d->held[min], &d->held[min + 1], (--d->num_held - min) * sizeof(Held));
++}
++
++void mvd_flush(MacVideoDec *d)
++{
++    while (d->num_held) {
++        output_first(d);
++    }
++}
++
++static void hold(MacVideoDec *d, CVPixelBufferRef pic, int32_t id, int64_t poc, int reorder)
++{
++    d->held[d->num_held++] = (Held){ CVPixelBufferRetain(pic), id, poc };
++    while (d->num_held > reorder) {
++        output_first(d);
++    }
++}
++
++/* VideoToolbox */
++
++static void vt_output(void *opaque, void *frame, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef pic,
++                      CMTime pts, CMTime duration)
++{
++    MacVideoDec *d = opaque;
++
++    d->got_status = status;
++    if (!status && pic && !d->got) {
++        d->got = CVPixelBufferRetain(pic);
++    }
++}
++
++static void close_vt(MacVideoDec *d)
++{
++    if (d->vt) {
++        VTDecompressionSessionInvalidate(d->vt);
++        CFRelease(d->vt);
++        d->vt = NULL;
++    }
++}
++
++static void set_format(MacVideoDec *d, CMVideoFormatDescriptionRef fmt)
++{
++    if (d->vt && !VTDecompressionSessionCanAcceptFormatDescription(d->vt, fmt)) {
++        close_vt(d);
++    }
++    if (d->fmt) {
++        CFRelease(d->fmt);
++    }
++    d->fmt = fmt;
++}
++
++static bool open_vt(MacVideoDec *d)
++{
++    CFTypeRef full = CMFormatDescriptionGetExtension(d->fmt, kCMFormatDescriptionExtension_FullRangeVideo);
++    int32_t pf = full && CFEqual(full, kCFBooleanTrue) ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
++                                                       : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
++    CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
++    const void *k[] = { kCVPixelBufferPixelFormatTypeKey }, *v[] = { num };
++    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks,
++                                               &kCFTypeDictionaryValueCallBacks);
++    VTDecompressionOutputCallbackRecord cb = { vt_output, d };
++    OSStatus r = VTDecompressionSessionCreate(NULL, d->fmt, NULL, attrs, &cb, &d->vt);
++
++    CFRelease(attrs);
++    CFRelease(num);
++    if (r) {
++        d->vt = NULL;
++        g_printerr("mac-video: can't open a decoder: %d\n", (int)r);
++    }
++    return !r;
++}
++
++/* Decode one picture synchronously. Returns NULL if there is none (d->got_status says why). */
++static CVPixelBufferRef vt_decode(MacVideoDec *d, const uint8_t *data, size_t len)
++{
++    CMBlockBufferRef block = NULL;
++    CMSampleBufferRef sample = NULL;
++    OSStatus r;
++
++    d->got = NULL;
++    d->got_status = 0;
++    for (int attempt = 0; attempt < 2; attempt++) {
++        if (!d->vt && !open_vt(d)) {
++            d->got_status = kVTVideoDecoderMalfunctionErr;
++            return NULL;
++        }
++        r = CMBlockBufferCreateWithMemoryBlock(NULL, (void *)data, len, kCFAllocatorNull, NULL, 0, len, 0, &block);
++        if (!r) {
++            r = CMSampleBufferCreateReady(NULL, block, d->fmt, 1, 0, NULL, 1, &len, &sample);
++        }
++        if (!r) {
++            r = VTDecompressionSessionDecodeFrame(d->vt, sample, 0, NULL, NULL);
++            VTDecompressionSessionWaitForAsynchronousFrames(d->vt);
++        }
++        if (sample) {
++            CFRelease(sample);
++            sample = NULL;
++        }
++        if (block) {
++            CFRelease(block);
++            block = NULL;
++        }
++        if (r != kVTInvalidSessionErr) {
++            break;
++        }
++        close_vt(d); /* the decoder went away, e.g. because the Mac slept */
++        d->got_status = 0;
++    }
++    if (r) {
++        d->got_status = r;
++    }
++    return d->got;
++}
++
++/* H.264 and HEVC */
++
++static bool update_param_format(MacVideoDec *d, int pps)
++{
++    const uint8_t *p[3];
++    size_t n[3];
++    int num = 0, sps = d->pps[pps].sps_id;
++    CMVideoFormatDescriptionRef fmt = NULL;
++    OSStatus r;
++
++    if (d->fmt && d->cur_pps == pps && d->cur_sps == sps) {
++        return true;
++    }
++    if (d->codec == MVD_HEVC) {
++        for (int i = 0; i < 16 && !num; i++) {
++            if (d->vps[i]) {
++                p[num] = g_bytes_get_data(d->vps[i], &n[num]);
++                num++;
++            }
++        }
++        if (!num) {
++            return false;
++        }
++    }
++    p[num] = g_bytes_get_data(d->sps[sps].nal, &n[num]);
++    num++;
++    p[num] = g_bytes_get_data(d->pps[pps].nal, &n[num]);
++    num++;
++    r = d->codec == MVD_HEVC
++        ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, num, p, n, 4, NULL, &fmt)
++        : CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, num, p, n, 4, &fmt);
++    if (r) {
++        return false;
++    }
++    d->cur_pps = pps;
++    d->cur_sps = sps;
++    set_format(d, fmt);
++    return true;
++}
++
++typedef struct {
++    int pps;
++    bool key, idr, skip, is_ref;
++    int64_t poc;
++    int reorder;
++} Slice;
++
++static int32_t poc_msb(MacVideoDec *d, int32_t lsb, int bits)
++{
++    int32_t max = 1 << bits;
++
++    if (lsb < d->prev_lsb && d->prev_lsb - lsb >= max / 2) {
++        return d->prev_msb + max;
++    }
++    if (lsb > d->prev_lsb && lsb - d->prev_lsb > max / 2) {
++        return d->prev_msb - max;
++    }
++    return d->prev_msb;
++}
++
++static bool h264_slice(MacVideoDec *d, const uint8_t *nal, size_t len, Slice *s)
++{
++    uint8_t rbsp[64];
++    Bits b = { rbsp, 8 * unescape(rbsp, sizeof(rbsp), nal, len) };
++    int type = nal[0] & 31;
++    uint32_t pps, slice_type;
++    const Sps *sps;
++
++    s->is_ref = nal[0] >> 5 & 3;
++    s->idr = type == 5;
++    get_bits(&b, 8);
++    get_ue(&b);
++    slice_type = get_ue(&b) % 5;
++    pps = get_ue(&b);
++    if (b.overrun || pps > 255 || !d->pps[pps].valid || !d->sps[d->pps[pps].sps_id].valid) {
++        return false;
++    }
++    sps = &d->sps[d->pps[pps].sps_id];
++    s->pps = pps;
++    s->reorder = sps->reorder;
++    /* Some streams have no IDR pictures, only I pictures to start at. */
++    s->key = s->idr || slice_type == 2 || slice_type == 4;
++    if (sps->separate_planes) {
++        get_bits(&b, 2);
++    }
++    get_bits(&b, sps->frame_num_bits);
++    if (!sps->frame_mbs_only && get_bits(&b, 1)) {
++        get_bits(&b, 1);
++    }
++    if (s->idr) {
++        get_ue(&b);
++        d->prev_msb = d->prev_lsb = 0;
++    }
++    if (sps->poc_type == 0) {
++        int32_t lsb = get_bits(&b, sps->poc_lsb_bits), msb = poc_msb(d, lsb, sps->poc_lsb_bits);
++
++        s->poc = (int64_t)msb + lsb;
++        if (s->is_ref) {
++            d->prev_msb = msb;
++            d->prev_lsb = lsb;
++        }
++    }
++    return !b.overrun;
++}
++
++static bool hevc_slice(MacVideoDec *d, const uint8_t *nal, size_t len, Slice *s)
++{
++    uint8_t rbsp[64];
++    Bits b = { rbsp, 8 * unescape(rbsp, sizeof(rbsp), nal, len) };
++    int type = nal[0] >> 1 & 63, tid = (nal[1] & 7) - 1;
++    bool irap = type >= 16 && type <= 23, cra = type == 21, start;
++    int32_t lsb = 0, msb;
++    uint32_t pps;
++    const Sps *sps;
++
++    get_bits(&b, 16);
++    if (!get_bits(&b, 1)) {
++        return false; /* not the first slice of the picture */
++    }
++    if (irap) {
++        get_bits(&b, 1);
++    }
++    pps = get_ue(&b);
++    if (b.overrun || pps > 63 || !d->pps[pps].valid || !d->sps[d->pps[pps].sps_id].valid) {
++        return false;
++    }
++    sps = &d->sps[d->pps[pps].sps_id];
++    s->pps = pps;
++    s->reorder = sps->reorder;
++    s->key = irap;
++    start = irap && (!cra || d->need_key);
++    s->idr = start;
++    /* Pictures that refer to ones before the CRA picture we started at can't be decoded. */
++    s->skip = type == 8 || type == 9;
++    get_bits(&b, d->pps[pps].extra_slice_bits);
++    get_ue(&b);
++    if (d->pps[pps].output_flag_present) {
++        get_bits(&b, 1);
++    }
++    if (sps->separate_planes) {
++        get_bits(&b, 2);
++    }
++    if (type != 19 && type != 20) {
++        lsb = get_bits(&b, sps->poc_lsb_bits);
++    }
++    msb = start ? 0 : poc_msb(d, lsb, sps->poc_lsb_bits);
++    s->poc = (int64_t)msb + lsb;
++    if (tid == 0 && !(type <= 14 && type % 2 == 0) && !(type >= 6 && type <= 9)) {
++        d->prev_msb = msb;
++        d->prev_lsb = lsb;
++    }
++    return !b.overrun;
++}
++
++static const uint8_t *find_start_code(const uint8_t *p, const uint8_t *end)
++{
++    for (; p + 3 <= end; p++) {
++        if (!p[0] && !p[1] && p[2] == 1) {
++            return p;
++        }
++    }
++    return end;
++}
++
++static bool give_up(MacVideoDec *d)
++{
++    if (++d->errors == 1 || d->errors == MAX_ERRORS) {
++        g_printerr("mac-video: can't decode a picture: %d\n", (int)d->got_status);
++    }
++    return d->errors >= MAX_ERRORS;
++}
++
++static bool decode_nals(MacVideoDec *d, int32_t id, const uint8_t *data, size_t len)
++{
++    const uint8_t *end = data + len, *p = find_start_code(data, end), *next;
++    bool hevc = d->codec == MVD_HEVC, have = false, ok = true;
++    GByteArray *au = g_byte_array_new();
++    Slice s = { 0 };
++    CVPixelBufferRef pic;
++
++    for (; p < end; p = next) {
++        size_t n;
++        int type;
++
++        p += 3;
++        next = find_start_code(p, end);
++        n = next - p;
++        while (n && !p[n - 1]) {
++            n--; /* zeros that belong to the next start code */
++        }
++        if (n < (hevc ? 3 : 2)) {
++            continue;
++        }
++        type = hevc ? p[0] >> 1 & 63 : p[0] & 31;
++        if (hevc ? type == 32 : false) {
++            bool changed = false;
++
++            set_nal(&d->vps[p[2] >> 4], p, n, &changed);
++            if (changed) {
++                d->cur_sps = -1;
++            }
++        } else if (type == (hevc ? 33 : 7)) {
++            hevc ? hevc_sps(d, p, n) : h264_sps(d, p, n);
++        } else if (type == (hevc ? 34 : 8)) {
++            hevc ? hevc_pps(d, p, n) : h264_pps(d, p, n);
++        } else if (hevc ? type < 32 : type >= 1 && type <= 5) {
++            uint8_t size[4] = { n >> 24, n >> 16, n >> 8, n };
++
++            if (!have) {
++                have = hevc ? hevc_slice(d, p, n, &s) : h264_slice(d, p, n, &s);
++            }
++            g_byte_array_append(au, size, 4);
++            g_byte_array_append(au, p, n);
++        }
++    }
++    if (!have || (d->need_key && !s.key)) {
++        goto out;
++    }
++    if (s.idr) {
++        mvd_flush(d);
++        d->need_key = hevc; /* until a picture follows that doesn't have to be skipped */
++    }
++    if (s.skip && d->need_key) {
++        goto out;
++    }
++    d->need_key = false;
++    if (!update_param_format(d, s.pps)) {
++        ok = !give_up(d);
++        goto out;
++    }
++    pic = vt_decode(d, au->data, au->len);
++    if (pic) {
++        hold(d, pic, id, s.poc, s.reorder);
++        CVPixelBufferRelease(pic);
++        d->errors = 0;
++    } else if (d->got_status) {
++        ok = !give_up(d);
++    }
++out:
++    g_byte_array_free(au, true);
++    return ok;
++}
++
++/* VP9 */
++
++typedef struct {
++    bool key, shown, existing;
++    int width, height;
++    uint8_t profile, depth, subsampling, full_range;
++} Vp9Header;
++
++static bool vp9_header(const uint8_t *p, size_t len, Vp9Header *h)
++{
++    Bits b = { p, 8 * len };
++
++    *h = (Vp9Header){ .depth = 8, .subsampling = 1 };
++    if (get_bits(&b, 2) != 2) {
++        return false;
++    }
++    h->profile = get_bits(&b, 1);
++    h->profile |= get_bits(&b, 1) << 1;
++    if (h->profile == 3) {
++        get_bits(&b, 1);
++    }
++    if (get_bits(&b, 1)) {
++        h->existing = h->shown = true;
++        return !b.overrun;
++    }
++    h->key = !get_bits(&b, 1);
++    h->shown = get_bits(&b, 1);
++    get_bits(&b, 1);
++    if (!h->key) {
++        return !b.overrun;
++    }
++    if (get_bits(&b, 24) != 0x498342) {
++        return false;
++    }
++    if (h->profile >= 2) {
++        h->depth = get_bits(&b, 1) ? 12 : 10;
++    }
++    if (get_bits(&b, 3) != 7) { /* not sRGB */
++        h->full_range = get_bits(&b, 1);
++        if (h->profile & 1) {
++            get_bits(&b, 3);
++        }
++    } else {
++        return false;
++    }
++    h->width = get_bits(&b, 16) + 1;
++    h->height = get_bits(&b, 16) + 1;
++    return !b.overrun;
++}
++
++static bool vp9_format(MacVideoDec *d, const Vp9Header *h)
++{
++    uint8_t cfg[4] = { h->profile, h->depth, h->subsampling, h->full_range };
++    /* version, flags, profile, level (unknown), depth/subsampling/range, colours (unspecified) */
++    uint8_t vpcc[12] = { 1, 0, 0, 0, h->profile, 0, h->depth << 4 | h->subsampling << 1 | h->full_range, 2, 2, 2 };
++    CMVideoFormatDescriptionRef fmt = NULL;
++    CFDataRef data;
++    CFDictionaryRef atoms, ext;
++    OSStatus r;
++
++    if (h->width > MAX_DIM || h->height > MAX_DIM || h->profile) {
++        return false;
++    }
++    if (d->fmt && d->width == h->width && d->height == h->height && !memcmp(cfg, d->vpcc, 4)) {
++        return true;
++    }
++    data = CFDataCreate(NULL, vpcc, sizeof(vpcc));
++    atoms = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("vpcC") }, (const void *[]){ data }, 1,
++                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    ext = CFDictionaryCreate(NULL,
++        (const void *[]){ kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
++                          kCMFormatDescriptionExtension_FullRangeVideo },
++        (const void *[]){ atoms, h->full_range ? kCFBooleanTrue : kCFBooleanFalse }, 2,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    r = CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_VP9, h->width, h->height, ext, &fmt);
++    CFRelease(ext);
++    CFRelease(atoms);
++    CFRelease(data);
++    if (r) {
++        return false;
++    }
++    /* The dimensions are part of the session. */
++    if (d->width != h->width || d->height != h->height) {
++        close_vt(d);
++    }
++    d->width = h->width;
++    d->height = h->height;
++    memcpy(d->vpcc, cfg, 4);
++    set_format(d, fmt);
++    return true;
++}
++
++/* VideoToolbox wants exactly one shown frame per sample, with the hidden ones before it in a superframe. */
++static bool vp9_frame(MacVideoDec *d, int32_t id, const uint8_t *p, size_t len)
++{
++    CVPixelBufferRef pic;
++    Vp9Header h;
++    uint32_t size = len;
++    bool ok = true;
++
++    if (!len || !vp9_header(p, len, &h) || (d->need_key && !h.key)) {
++        return true;
++    }
++    if (h.key && !vp9_format(d, &h)) {
++        d->got_status = kVTVideoDecoderUnsupportedDataFormatErr;
++        return !give_up(d);
++    }
++    d->need_key = false;
++    if (d->hidden_sizes->len >= 7) {
++        g_byte_array_set_size(d->hidden, 0);
++        g_array_set_size(d->hidden_sizes, 0);
++    }
++    g_byte_array_append(d->hidden, p, len);
++    g_array_append_val(d->hidden_sizes, size);
++    if (!h.shown) {
++        return true;
++    }
++    if (d->hidden_sizes->len > 1) {
++        uint8_t marker = 0xc0 | 3 << 3 | (d->hidden_sizes->len - 1);
++
++        g_byte_array_append(d->hidden, &marker, 1);
++        for (guint i = 0; i < d->hidden_sizes->len; i++) {
++            uint32_t n = GUINT32_TO_LE(g_array_index(d->hidden_sizes, uint32_t, i));
++
++            g_byte_array_append(d->hidden, (uint8_t *)&n, 4);
++        }
++        g_byte_array_append(d->hidden, &marker, 1);
++    }
++    pic = vt_decode(d, d->hidden->data, d->hidden->len);
++    g_byte_array_set_size(d->hidden, 0);
++    g_array_set_size(d->hidden_sizes, 0);
++    if (pic) {
++        d->output(d->opaque, id, pic);
++        CVPixelBufferRelease(pic);
++        d->errors = 0;
++    } else if (d->got_status) {
++        ok = !give_up(d);
++    }
++    return ok;
++}
++
++static bool vp9_decode(MacVideoDec *d, int32_t id, const uint8_t *p, size_t len)
++{
++    uint8_t marker = len ? p[len - 1] : 0;
++
++    if ((marker & 0xe0) == 0xc0) {
++        int frames = (marker & 7) + 1, mag = (marker >> 3 & 3) + 1;
++        size_t index = 2 + mag * frames, pos = 0;
++
++        if (len >= index && p[len - index] == marker) {
++            const uint8_t *x = p + len - index + 1;
++
++            for (int i = 0; i < frames; i++) {
++                size_t n = 0;
++
++                for (int j = 0; j < mag; j++) {
++                    n |= (size_t)*x++ << (8 * j);
++                }
++                if (n > len - index - pos) {
++                    return true;
++                }
++                if (!vp9_frame(d, id, p + pos, n)) {
++                    return false;
++                }
++                pos += n;
++            }
++            return true;
++        }
++    }
++    return vp9_frame(d, id, p, len);
++}
++
++/* Interface */
++
++static CMVideoCodecType vt_codec(MvdCodec codec)
++{
++    return codec == MVD_H264 ? kCMVideoCodecType_H264 : codec == MVD_VP9 ? kCMVideoCodecType_VP9
++                                                                       : kCMVideoCodecType_HEVC;
++}
++
++bool mvd_supported(MvdCodec codec)
++{
++    if (codec == MVD_VP9) {
++        VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
++    }
++    return codec < MVD_NUM_CODECS && VTIsHardwareDecodeSupported(vt_codec(codec));
++}
++
++MacVideoDec *mvd_new(MvdCodec codec, MvdOutput output, void *opaque)
++{
++    MacVideoDec *d;
++
++    if (!mvd_supported(codec)) {
++        return NULL;
++    }
++    d = g_new0(MacVideoDec, 1);
++    d->codec = codec;
++    d->output = output;
++    d->opaque = opaque;
++    d->need_key = true;
++    d->cur_sps = d->cur_pps = -1;
++    d->hidden = g_byte_array_new();
++    d->hidden_sizes = g_array_new(false, false, sizeof(uint32_t));
++    return d;
++}
++
++bool mvd_decode(MacVideoDec *d, int32_t id, const uint8_t *data, size_t len)
++{
++    return d->codec == MVD_VP9 ? vp9_decode(d, id, data, len) : decode_nals(d, id, data, len);
++}
++
++void mvd_reset(MacVideoDec *d)
++{
++    while (d->num_held) {
++        CVPixelBufferRelease(d->held[--d->num_held].pic);
++    }
++    g_byte_array_set_size(d->hidden, 0);
++    g_array_set_size(d->hidden_sizes, 0);
++    d->need_key = true;
++    d->errors = 0;
++}
++
++void mvd_free(MacVideoDec *d)
++{
++    if (!d) {
++        return;
++    }
++    mvd_reset(d);
++    close_vt(d);
++    if (d->fmt) {
++        CFRelease(d->fmt);
++    }
++    for (int i = 0; i < 32; i++) {
++        g_clear_pointer(&d->sps[i].nal, g_bytes_unref);
++    }
++    for (int i = 0; i < 256; i++) {
++        g_clear_pointer(&d->pps[i].nal, g_bytes_unref);
++    }
++    for (int i = 0; i < 16; i++) {
++        g_clear_pointer(&d->vps[i], g_bytes_unref);
++    }
++    g_byte_array_free(d->hidden, true);
++    g_array_free(d->hidden_sizes, true);
++    g_free(d);
++}
+--- a/hw/char/mac-video-dec.h
++++ b/hw/char/mac-video-dec.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef MAC_VIDEO_DEC_H
++#define MAC_VIDEO_DEC_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++
++typedef enum { MVD_H264, MVD_VP9, MVD_HEVC, MVD_NUM_CODECS } MvdCodec;
++
++typedef struct MacVideoDec MacVideoDec;
++struct __CVBuffer;
++
++/* Called in display order. @id is that of the mvd_decode() call the picture came from. */
++typedef void (*MvdOutput)(void *opaque, int32_t id, struct __CVBuffer *pic);
++
++bool mvd_supported(MvdCodec codec);
++MacVideoDec *mvd_new(MvdCodec codec, MvdOutput output, void *opaque);
++void mvd_free(MacVideoDec *d);
++/*
++ * Decode one access unit (H.264 and HEVC in Annex B format, or only parameter sets) or one VP9
++ * (super)frame. Bad data is skipped; returns false if decoding can't go on.
++ */
++bool mvd_decode(MacVideoDec *d, int32_t id, const uint8_t *data, size_t len);
++/* Output all pictures that are still held back for reordering. */
++void mvd_flush(MacVideoDec *d);
++/* Forget them instead. The next picture should be a key frame. */
++void mvd_reset(MacVideoDec *d);
++
++#endif
+--- a/hw/char/mac-video-port.c
++++ b/hw/char/mac-video-port.c
+@@ -0,0 +1,396 @@
++/*
++ * Virtio-serial port that decodes video with the Mac's VideoToolbox
++ *
++ *   -device virtio-serial-pci -device mac-video-port
++ *
++ * See mac-video-proto.h for what is said over it. Each session decodes on its own serial queue. The
++ * port itself is only touched from the main loop, as the virtio code needs the BQL.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/lockable.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/virtio/virtio-serial.h"
++#include "migration/vmstate.h"
++#include "mac-video-dec.h"
++#include "mac-video-proto.h"
++#include <CoreVideo/CoreVideo.h>
++#include <dispatch/dispatch.h>
++
++QEMU_BUILD_BUG_ON((int)MVD_H264 != MVP_H264 || (int)MVD_VP9 != MVP_VP9 || (int)MVD_HEVC != MVP_HEVC);
++
++#define TYPE_MAC_VIDEO_PORT "mac-video-port"
++OBJECT_DECLARE_SIMPLE_TYPE(MacVideoPort, MAC_VIDEO_PORT)
++
++/* If the guest doesn't read its pictures, don't take more from it. */
++#define MAX_QUEUED_BYTES (256u << 20)
++
++typedef struct OutMsg {
++    QSIMPLEQ_ENTRY(OutMsg) next;
++    uint32_t session;
++    size_t len, sent;
++    uint8_t data[];
++} OutMsg;
++
++typedef struct Session {
++    MacVideoPort *port;
++    uint32_t id;
++    MacVideoDec *dec;
++    dispatch_queue_t queue;
++    bool failed;
++} Session;
++
++struct MacVideoPort {
++    VirtIOSerialPort parent_obj;
++
++    /* main loop only */
++    GHashTable *sessions;
++    struct mvp_header hdr;
++    size_t hdr_len;
++    uint8_t *data;
++    size_t data_len;
++    bool broken;
++    QEMUBH *bh;
++
++    QemuMutex lock; /* protects the rest */
++    QSIMPLEQ_HEAD(, OutMsg) out;
++    size_t out_bytes;
++};
++
++/* Messages to the guest; any thread */
++
++static OutMsg *new_msg(uint32_t type, uint32_t session, int32_t arg, uint32_t len)
++{
++    OutMsg *m = g_malloc(sizeof(*m) + sizeof(struct mvp_header) + len);
++    struct mvp_header h = { cpu_to_le32(type), cpu_to_le32(session), cpu_to_le32(arg), cpu_to_le32(len) };
++
++    m->session = session;
++    m->sent = 0;
++    m->len = sizeof(h) + len;
++    memcpy(m->data, &h, sizeof(h));
++    return m;
++}
++
++static void send_msg(MacVideoPort *s, OutMsg *m)
++{
++    WITH_QEMU_LOCK_GUARD(&s->lock) {
++        QSIMPLEQ_INSERT_TAIL(&s->out, m, next);
++        s->out_bytes += m->len;
++    }
++    qemu_bh_schedule(s->bh);
++}
++
++static void picture_cb(void *opaque, int32_t id, CVPixelBufferRef pic)
++{
++    Session *ss = opaque;
++    size_t w = CVPixelBufferGetWidth(pic), h = CVPixelBufferGetHeight(pic);
++    size_t cw = DIV_ROUND_UP(w, 2) * 2, ch = DIV_ROUND_UP(h, 2);
++    struct mvp_picture p = { cpu_to_le32(w), cpu_to_le32(h) };
++    OutMsg *m;
++    uint8_t *d;
++
++    if (CVPixelBufferLockBaseAddress(pic, kCVPixelBufferLock_ReadOnly)) {
++        return;
++    }
++    m = new_msg(MVP_PICTURE, ss->id, id, sizeof(p) + w * h + cw * ch);
++    d = m->data + sizeof(struct mvp_header);
++    memcpy(d, &p, sizeof(p));
++    d += sizeof(p);
++    for (int i = 0; i < 2; i++) {
++        const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(pic, i);
++        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pic, i);
++        size_t row = i ? cw : w, rows = i ? ch : h;
++
++        if (stride == row) {
++            memcpy(d, src, row * rows);
++            d += row * rows;
++        } else {
++            for (size_t y = 0; y < rows; y++, d += row) {
++                memcpy(d, src + y * stride, row);
++            }
++        }
++    }
++    CVPixelBufferUnlockBaseAddress(pic, kCVPixelBufferLock_ReadOnly);
++    send_msg(ss->port, m);
++}
++
++/* Main loop */
++
++static bool too_much_queued(MacVideoPort *s)
++{
++    QEMU_LOCK_GUARD(&s->lock);
++    return s->out_bytes > MAX_QUEUED_BYTES;
++}
++
++static void send_queued(MacVideoPort *s)
++{
++    VirtIOSerialPort *port = VIRTIO_SERIAL_PORT(s);
++    OutMsg *m;
++
++    for (;;) {
++        size_t n;
++
++        WITH_QEMU_LOCK_GUARD(&s->lock) {
++            m = QSIMPLEQ_FIRST(&s->out);
++        }
++        if (!m) {
++            break;
++        }
++        n = virtio_serial_write(port, m->data + m->sent, m->len - m->sent);
++        m->sent += n;
++        if (m->sent < m->len) {
++            return; /* guest_writable() continues */
++        }
++        WITH_QEMU_LOCK_GUARD(&s->lock) {
++            QSIMPLEQ_REMOVE_HEAD(&s->out, next);
++            s->out_bytes -= m->len;
++        }
++        g_free(m);
++    }
++}
++
++static void drop_queued(MacVideoPort *s)
++{
++    OutMsg *m;
++
++    QEMU_LOCK_GUARD(&s->lock);
++    while ((m = QSIMPLEQ_FIRST(&s->out))) {
++        QSIMPLEQ_REMOVE_HEAD(&s->out, next);
++        g_free(m);
++    }
++    s->out_bytes = 0;
++}
++
++static void port_bh(void *opaque)
++{
++    MacVideoPort *s = opaque;
++    VirtIOSerialPort *port = VIRTIO_SERIAL_PORT(s);
++
++    send_queued(s);
++    if (port->throttled && !too_much_queued(s)) {
++        virtio_serial_throttle_port(port, false);
++    }
++}
++
++static void close_session(gpointer opaque)
++{
++    Session *ss = opaque;
++
++    /* Skip what is still queued. */
++    qatomic_set(&ss->failed, true);
++    dispatch_sync(ss->queue, ^{ mvd_free(ss->dec); });
++    dispatch_release(ss->queue);
++    g_free(ss);
++}
++
++static void handle_message(MacVideoPort *s, uint8_t *data)
++{
++    struct mvp_header *h = &s->hdr;
++    Session *ss = g_hash_table_lookup(s->sessions, GUINT_TO_POINTER(h->session));
++    int32_t arg = h->arg;
++    uint32_t len = h->len;
++
++    if (h->type == MVP_OPEN) {
++        MacVideoDec *dec;
++
++        if (ss || g_hash_table_size(s->sessions) >= MVP_MAX_SESSIONS || arg < 0 || arg >= MVP_NUM_CODECS) {
++            send_msg(s, new_msg(MVP_ERROR, h->session, 0, 0));
++            goto out;
++        }
++        ss = g_new0(Session, 1);
++        dec = mvd_new(arg, picture_cb, ss);
++        if (!dec) {
++            g_free(ss);
++            send_msg(s, new_msg(MVP_ERROR, h->session, 0, 0));
++            goto out;
++        }
++        ss->port = s;
++        ss->id = h->session;
++        ss->dec = dec;
++        ss->queue = dispatch_queue_create("mac-video", dispatch_queue_attr_make_with_qos_class(
++            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++        g_hash_table_insert(s->sessions, GUINT_TO_POINTER(h->session), ss);
++        goto out;
++    }
++    if (!ss) {
++        goto out;
++    }
++    switch (h->type) {
++    case MVP_DECODE:
++        dispatch_async(ss->queue, ^{
++            if (!qatomic_read(&ss->failed) && !mvd_decode(ss->dec, arg, data, len)) {
++                qatomic_set(&ss->failed, true);
++                send_msg(s, new_msg(MVP_ERROR, ss->id, 0, 0));
++            }
++            send_msg(s, new_msg(MVP_DECODED, ss->id, arg, 0));
++            g_free(data);
++        });
++        return;
++    case MVP_FLUSH:
++        dispatch_async(ss->queue, ^{
++            mvd_flush(ss->dec);
++            send_msg(s, new_msg(MVP_FLUSHED, ss->id, 0, 0));
++        });
++        break;
++    case MVP_RESET:
++        dispatch_async(ss->queue, ^{
++            mvd_reset(ss->dec);
++            send_msg(s, new_msg(MVP_RESET_DONE, ss->id, 0, 0));
++        });
++        break;
++    case MVP_CLOSE:
++        g_hash_table_remove(s->sessions, GUINT_TO_POINTER(h->session));
++        break;
++    }
++out:
++    g_free(data);
++}
++
++static ssize_t have_data(VirtIOSerialPort *port, const uint8_t *buf, ssize_t len)
++{
++    MacVideoPort *s = MAC_VIDEO_PORT(port);
++    const uint8_t *p = buf, *end = buf + len;
++
++    while (p < end && !s->broken) {
++        size_t n;
++
++        if (s->hdr_len < sizeof(s->hdr)) {
++            n = MIN(sizeof(s->hdr) - s->hdr_len, end - p);
++            memcpy((uint8_t *)&s->hdr + s->hdr_len, p, n);
++            p += n;
++            s->hdr_len += n;
++            if (s->hdr_len < sizeof(s->hdr)) {
++                break;
++            }
++            s->hdr.type = le32_to_cpu(s->hdr.type);
++            s->hdr.session = le32_to_cpu(s->hdr.session);
++            s->hdr.arg = le32_to_cpu(s->hdr.arg);
++            s->hdr.len = le32_to_cpu(s->hdr.len);
++            s->data_len = 0;
++            if (s->hdr.len > MVP_MAX_DATA) {
++                error_report("mac-video-port: the guest sent a message of %u bytes; ignoring it from now on",
++                             s->hdr.len);
++                s->broken = true;
++                break;
++            }
++            s->data = g_malloc(s->hdr.len + 1);
++        }
++        n = MIN(s->hdr.len - s->data_len, end - p);
++        memcpy(s->data + s->data_len, p, n);
++        p += n;
++        s->data_len += n;
++        if (s->data_len == s->hdr.len) {
++            uint8_t *data = g_steal_pointer(&s->data);
++
++            s->hdr_len = 0;
++            handle_message(s, data);
++        }
++    }
++    if (too_much_queued(s)) {
++        virtio_serial_throttle_port(port, true);
++    }
++    return len;
++}
++
++static void reset_state(MacVideoPort *s)
++{
++    g_hash_table_remove_all(s->sessions);
++    drop_queued(s);
++    g_clear_pointer(&s->data, g_free);
++    s->hdr_len = 0;
++    s->broken = false;
++}
++
++static void set_guest_connected(VirtIOSerialPort *port, int connected)
++{
++    MacVideoPort *s = MAC_VIDEO_PORT(port);
++
++    reset_state(s);
++    if (port->throttled) {
++        virtio_serial_throttle_port(port, false);
++    }
++    if (connected) {
++        int32_t caps = 0;
++
++        for (int i = 0; i < MVD_NUM_CODECS; i++) {
++            caps |= mvd_supported(i) << i;
++        }
++        send_msg(s, new_msg(MVP_CAPS, 0, caps, 0));
++    }
++}
++
++static void guest_writable(VirtIOSerialPort *port)
++{
++    qemu_bh_schedule(MAC_VIDEO_PORT(port)->bh);
++}
++
++static void mac_video_port_realize(DeviceState *dev, Error **errp)
++{
++    MacVideoPort *s = MAC_VIDEO_PORT(dev);
++    VirtIOSerialPort *port = VIRTIO_SERIAL_PORT(dev);
++
++    if (port->id == 0) {
++        error_setg(errp, "Port number 0 on virtio-serial devices is reserved for virtconsole devices");
++        return;
++    }
++    if (!port->name) {
++        port->name = g_strdup(MVP_PORT_NAME);
++    }
++    qemu_mutex_init(&s->lock);
++    QSIMPLEQ_INIT(&s->out);
++    s->sessions = g_hash_table_new_full(NULL, NULL, NULL, close_session);
++    s->bh = qemu_bh_new_guarded(port_bh, s, &dev->mem_reentrancy_guard);
++    virtio_serial_open(port);
++}
++
++static void mac_video_port_unrealize(DeviceState *dev)
++{
++    MacVideoPort *s = MAC_VIDEO_PORT(dev);
++
++    if (s->sessions) {
++        reset_state(s);
++        g_hash_table_destroy(s->sessions);
++        qemu_bh_delete(s->bh);
++        qemu_mutex_destroy(&s->lock);
++    }
++}
++
++static const VMStateDescription vmstate_mac_video_port = {
++    .name = TYPE_MAC_VIDEO_PORT,
++    .unmigratable = 1,
++};
++
++static void mac_video_port_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VirtIOSerialPortClass *k = VIRTIO_SERIAL_PORT_CLASS(klass);
++
++    dc->desc = "Decodes video with the Mac's VideoToolbox";
++    dc->vmsd = &vmstate_mac_video_port;
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    k->realize = mac_video_port_realize;
++    k->unrealize = mac_video_port_unrealize;
++    k->have_data = have_data;
++    k->set_guest_connected = set_guest_connected;
++    k->guest_writable = guest_writable;
++}
++
++static const TypeInfo mac_video_port_info = {
++    .name = TYPE_MAC_VIDEO_PORT,
++    .parent = TYPE_VIRTIO_SERIAL_PORT,
++    .instance_size = sizeof(MacVideoPort),
++    .class_init = mac_video_port_class_init,
++};
++
++static void mac_video_port_register_types(void)
++{
++    type_register_static(&mac_video_port_info);
++}
++
++type_init(mac_video_port_register_types)
+--- a/hw/char/mac-video-proto.h
++++ b/hw/char/mac-video-proto.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * What goes over the "org.qemu.mac-video" virtio-serial port. Everything is little-endian. A message
++ * is a header followed by @len bytes. The guest picks the session numbers.
++ */
++#ifndef MAC_VIDEO_PROTO_H
++#define MAC_VIDEO_PROTO_H
++
++#include <stdint.h>
++
++#define MVP_PORT_NAME "org.qemu.mac-video"
++#define MVP_MAX_DATA (16u << 20)
++#define MVP_MAX_SESSIONS 32
++
++enum {
++    /* guest to host */
++    MVP_OPEN = 1, /* arg: codec */
++    MVP_DECODE,   /* arg: id, data: an access unit */
++    MVP_FLUSH,    /* output everything, then answer MVP_FLUSHED */
++    MVP_RESET,    /* drop everything, then answer MVP_RESET_DONE */
++    MVP_CLOSE,
++    /* host to guest */
++    MVP_CAPS = 16,  /* arg: bit mask of codecs, session: 0; sent when the port is opened */
++    MVP_PICTURE,    /* arg: id, data: struct mvp_picture, then NV12 without padding */
++    MVP_DECODED,    /* arg: id; that access unit has been dealt with */
++    MVP_FLUSHED,
++    MVP_RESET_DONE,
++    MVP_ERROR,      /* the session is unusable */
++};
++
++enum { MVP_H264, MVP_VP9, MVP_HEVC, MVP_NUM_CODECS };
++
++struct mvp_header {
++    uint32_t type, session;
++    int32_t arg;
++    uint32_t len;
++};
++
++struct mvp_picture {
++    uint32_t width, height;
++};
++
++#endif
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -42,3 +42,10 @@
+ 
+ specific_ss.add(when: 'CONFIG_TERMINAL3270', if_true: files('terminal3270.c'))
+ specific_ss.add(when: 'CONFIG_PSERIES', if_true: files('spapr_vty.c'))
++
++if host_os == 'darwin'
++  videotoolbox = dependency('appleframeworks',
++                            modules: ['VideoToolbox', 'CoreMedia', 'CoreVideo', 'CoreFoundation'])
++  system_ss.add(when: 'CONFIG_VIRTIO_SERIAL',
++                if_true: [files('mac-video-port.c', 'mac-video-dec.c'), videotoolbox])
++endif
+--- a/hw/core/sysbus-fdt.c
++++ b/hw/core/sysbus-fdt.c
+@@ -34,6 +34,7 @@
+ #include "hw/arm/smmuv3.h"
+ #include "hw/core/platform-bus.h"
+ #include "hw/display/ramfb.h"
++#include "hw/misc/goldfish-battery.h"
+ #include "hw/uefi/var-service-api.h"
+ #include "hw/arm/fdt.h"
+ #include "hw/watchdog/sbsa_gwdt.h"
+@@ -119,6 +120,29 @@
+     return 0;
+ }
+ 
++static int add_goldfish_battery_node(SysBusDevice *sbdev, void *opaque)
++{
++    PlatformBusFDTData *data = opaque;
++    PlatformBusDevice *pbus = data->pbus;
++    void *fdt = data->fdt;
++    uint64_t mmio_base = platform_bus_get_mmio_addr(pbus, sbdev, 0);
++    int irq = platform_bus_get_irqn(pbus, sbdev, 0) + data->irq_start;
++    char *nodename = g_strdup_printf("%s/battery@%" PRIx64,
++                                     data->pbus_node_name, mmio_base);
++
++    qemu_fdt_add_subnode(fdt, nodename);
++    qemu_fdt_setprop_string(fdt, nodename,
++                            "compatible", "google,goldfish-battery");
++    qemu_fdt_setprop_sized_cells(fdt, nodename, "reg",
++                                 1, mmio_base,
++                                 1, GOLDFISH_BATTERY_REGS_SIZE);
++    qemu_fdt_setprop_cells(fdt, nodename, "interrupts",
++                           GIC_FDT_IRQ_TYPE_SPI, irq,
++                           GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++    g_free(nodename);
++    return 0;
++}
++
+ static int no_fdt_node(SysBusDevice *sbdev, void *opaque)
+ {
+     return 0;
+@@ -142,6 +166,7 @@
+     TYPE_BINDING(TYPE_RAMFB_DEVICE, no_fdt_node),
+     TYPE_BINDING(TYPE_UEFI_VARS_SYSBUS, add_uefi_vars_node),
+     TYPE_BINDING(TYPE_WDT_SBSA, no_fdt_node),
++    TYPE_BINDING(TYPE_GOLDFISH_BATTERY, add_goldfish_battery_node),
+     TYPE_BINDING("", NULL), /* last element */
+ };
+ 
+--- a/hw/misc/goldfish-battery.c
++++ b/hw/misc/goldfish-battery.c
+@@ -0,0 +1,313 @@
++/*
++ * The Android emulator's "goldfish" battery, showing the Mac's own battery
++ *
++ * Linux has a driver for it (drivers/power/supply/goldfish_battery.c, compatible
++ * "google,goldfish-battery").
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/goldfish-battery.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOKitLib.h>
++
++#define POLL_MS 5000
++
++enum {
++    REG_INT_STATUS = 0x00,
++    REG_INT_ENABLE = 0x04,
++    REG_AC_ONLINE = 0x08,
++    REG_STATUS = 0x0c,
++    REG_HEALTH = 0x10,
++    REG_PRESENT = 0x14,
++    REG_CAPACITY = 0x18,
++    REG_VOLTAGE = 0x1c,
++    REG_TEMP = 0x20,
++    REG_CHARGE_COUNTER = 0x24,
++    REG_VOLTAGE_MAX = 0x28,
++    REG_CURRENT_MAX = 0x2c,
++    REG_CURRENT_NOW = 0x30,
++    REG_CURRENT_AVG = 0x34,
++    REG_CHARGE_FULL = 0x38,
++    REG_CYCLE_COUNT = 0x40,
++};
++
++/* Linux's POWER_SUPPLY_STATUS_* and POWER_SUPPLY_HEALTH_GOOD */
++enum { ST_CHARGING = 1, ST_DISCHARGING, ST_NOT_CHARGING, ST_FULL };
++#define HEALTH_GOOD 1
++
++#define INT_BATTERY 1u
++#define INT_AC      2u
++
++/* What the guest can see; compared to find out if anything changed. */
++typedef struct BatteryInfo {
++    int32_t ac, present, status, capacity;
++    int32_t uv, ua, ua_avg, deci_c, uah, uah_full, cycles;
++    int32_t ac_uv, ac_ua;
++} BatteryInfo;
++
++struct GoldfishBatteryState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QEMUTimer *timer;
++    uint32_t int_status, int_enable;
++    uint32_t usable_percent;
++    BatteryInfo info;
++};
++
++static int64_t dict_int(CFDictionaryRef d, CFStringRef key, int64_t def)
++{
++    CFTypeRef v = d ? CFDictionaryGetValue(d, key) : NULL;
++    int64_t n;
++
++    if (v && CFGetTypeID(v) == CFNumberGetTypeID() &&
++        CFNumberGetValue(v, kCFNumberSInt64Type, &n)) {
++        return n;
++    }
++    return def;
++}
++
++static bool dict_bool(CFDictionaryRef d, CFStringRef key)
++{
++    CFTypeRef v = CFDictionaryGetValue(d, key);
++
++    return v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
++}
++
++/* A Mac without a battery is one with AC power and no battery present. */
++static BatteryInfo read_host_battery(uint32_t usable_percent)
++{
++    BatteryInfo b = { .ac = 1 };
++    CFMutableDictionaryRef d = NULL;
++    io_service_t svc = IOServiceGetMatchingService(
++        kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
++    CFTypeRef adapter, data;
++    int64_t percent, full;
++
++    if (!svc) {
++        return b;
++    }
++    if (IORegistryEntryCreateCFProperties(svc, &d, kCFAllocatorDefault, 0)
++        != KERN_SUCCESS || !d) {
++        IOObjectRelease(svc);
++        return b;
++    }
++    IOObjectRelease(svc);
++
++    data = CFDictionaryGetValue(d, CFSTR("BatteryData"));
++    if (!data || CFGetTypeID(data) != CFDictionaryGetTypeID()) {
++        data = d; /* older macOS versions have the capacity at the top level */
++    }
++    b.ac = dict_bool(d, CFSTR("ExternalConnected"));
++    b.present = 1;
++    percent = dict_int(d, CFSTR("CurrentCapacity"), 0) * 100 /
++              MAX(dict_int(d, CFSTR("MaxCapacity"), 100), 1);
++    b.capacity = MIN(MAX(percent, 0), 100);
++    if (dict_bool(d, CFSTR("IsCharging"))) {
++        b.status = ST_CHARGING;
++    } else if (!b.ac) {
++        b.status = ST_DISCHARGING;
++    } else {
++        b.status = b.capacity >= 100 || dict_bool(d, CFSTR("FullyCharged"))
++                   ? ST_FULL : ST_NOT_CHARGING;
++    }
++    b.uv = dict_int(d, CFSTR("Voltage"), 0) * 1000;
++    b.ua = (int32_t)dict_int(d, CFSTR("InstantAmperage"), 0) * 1000;
++    b.ua_avg = (int32_t)dict_int(d, CFSTR("Amperage"), 0) * 1000;
++    b.deci_c = dict_int(data, CFSTR("Temperature"), 2500) / 10;
++    b.cycles = dict_int(d, CFSTR("CycleCount"), 0);
++    /*
++     * Derive the charge from the percentage that macOS shows, not from the raw
++     * reading: the two differ by a few percent.
++     */
++    full = dict_int(data, CFSTR("AppleRawMaxCapacity"), 0);
++    if (full <= 0) {
++        full = 5000;
++    }
++    b.uah = full * 10 * b.capacity;
++    b.uah_full = full * 1000 * 100 / usable_percent;
++
++    adapter = CFDictionaryGetValue(d, CFSTR("AdapterDetails"));
++    if (b.ac && adapter && CFGetTypeID(adapter) == CFDictionaryGetTypeID()) {
++        b.ac_uv = dict_int(adapter, CFSTR("AdapterVoltage"), 0) * 1000;
++        b.ac_ua = dict_int(adapter, CFSTR("Current"), 0) * 1000;
++    }
++    CFRelease(d);
++    return b;
++}
++
++static void update_irq(GoldfishBatteryState *s)
++{
++    qemu_set_irq(s->irq, !!(s->int_status & s->int_enable));
++}
++
++static void poll_battery(void *opaque)
++{
++    GoldfishBatteryState *s = opaque;
++    BatteryInfo b = read_host_battery(s->usable_percent);
++
++    if (b.ac != s->info.ac) {
++        s->int_status |= INT_AC | INT_BATTERY;
++    }
++    if (b.present != s->info.present || b.status != s->info.status ||
++        b.capacity != s->info.capacity) {
++        s->int_status |= INT_BATTERY;
++    }
++    s->info = b;
++    update_irq(s);
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + POLL_MS);
++}
++
++static uint64_t goldfish_battery_read(void *opaque, hwaddr addr, unsigned size)
++{
++    GoldfishBatteryState *s = opaque;
++    uint32_t v;
++
++    switch (addr) {
++    case REG_INT_STATUS:
++        v = s->int_status;
++        s->int_status = 0;
++        update_irq(s);
++        return v;
++    case REG_INT_ENABLE:
++        return s->int_enable;
++    case REG_AC_ONLINE:
++        return s->info.ac;
++    case REG_STATUS:
++        return s->info.status;
++    case REG_HEALTH:
++        return HEALTH_GOOD;
++    case REG_PRESENT:
++        return s->info.present;
++    case REG_CAPACITY:
++        return s->info.capacity;
++    case REG_VOLTAGE:
++        return s->info.uv;
++    case REG_TEMP:
++        return s->info.deci_c;
++    case REG_CHARGE_COUNTER:
++        return s->info.uah;
++    case REG_VOLTAGE_MAX:
++        return s->info.ac_uv;
++    case REG_CURRENT_MAX:
++        return s->info.ac_ua;
++    case REG_CURRENT_NOW:
++        return (uint32_t)s->info.ua;
++    case REG_CURRENT_AVG:
++        return (uint32_t)s->info.ua_avg;
++    case REG_CHARGE_FULL:
++        return s->info.uah_full;
++    case REG_CYCLE_COUNT:
++        return s->info.cycles;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, addr);
++        return 0;
++    }
++}
++
++static void goldfish_battery_write(void *opaque, hwaddr addr, uint64_t val,
++                                   unsigned size)
++{
++    GoldfishBatteryState *s = opaque;
++
++    if (addr == REG_INT_ENABLE) {
++        s->int_enable = val;
++        update_irq(s);
++    } else {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, addr);
++    }
++}
++
++static const MemoryRegionOps goldfish_battery_ops = {
++    .read = goldfish_battery_read,
++    .write = goldfish_battery_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void goldfish_battery_reset(DeviceState *dev)
++{
++    GoldfishBatteryState *s = GOLDFISH_BATTERY(dev);
++
++    s->int_status = 0;
++    s->int_enable = 0;
++    update_irq(s);
++}
++
++static void goldfish_battery_realize(DeviceState *dev, Error **errp)
++{
++    GoldfishBatteryState *s = GOLDFISH_BATTERY(dev);
++
++    if (s->usable_percent < 1 || s->usable_percent > 100) {
++        error_setg(errp, "usable-percent must be between 1 and 100");
++        return;
++    }
++    memory_region_init_io(&s->iomem, OBJECT(s), &goldfish_battery_ops, s,
++                          TYPE_GOLDFISH_BATTERY, GOLDFISH_BATTERY_REGS_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, poll_battery, s);
++    poll_battery(s);
++    s->int_status = 0;
++}
++
++static void goldfish_battery_unrealize(DeviceState *dev)
++{
++    timer_free(GOLDFISH_BATTERY(dev)->timer);
++}
++
++static const Property goldfish_battery_properties[] = {
++    /*
++     * ChromeOS shows a battery as full at 97% of its capacity. Set this to 97
++     * to have it show the same number as macOS.
++     */
++    DEFINE_PROP_UINT32("usable-percent", GoldfishBatteryState, usable_percent,
++                       100),
++};
++
++static const VMStateDescription vmstate_goldfish_battery = {
++    .name = TYPE_GOLDFISH_BATTERY,
++    .unmigratable = 1,
++};
++
++static void goldfish_battery_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "Goldfish battery, showing the Mac's battery";
++    dc->realize = goldfish_battery_realize;
++    dc->unrealize = goldfish_battery_unrealize;
++    dc->vmsd = &vmstate_goldfish_battery;
++    dc->user_creatable = true;
++    dc->hotpluggable = false;
++    device_class_set_legacy_reset(dc, goldfish_battery_reset);
++    device_class_set_props(dc, goldfish_battery_properties);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo goldfish_battery_info = {
++    .name = TYPE_GOLDFISH_BATTERY,
++    .parent = TYPE_DYNAMIC_SYS_BUS_DEVICE,
++    .instance_size = sizeof(GoldfishBatteryState),
++    .class_init = goldfish_battery_class_init,
++};
++
++static void goldfish_battery_register_types(void)
++{
++    type_register_static(&goldfish_battery_info);
++}
++
++type_init(goldfish_battery_register_types)
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -182,3 +182,7 @@
+ 
+ # Qualcomm Hexagon DSP subsystems
+ system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
++
++if host_os == 'darwin'
++  system_ss.add(when: 'CONFIG_PLATFORM_BUS', if_true: [files('goldfish-battery.c'), iokit, coref])
++endif
+--- a/include/hw/misc/goldfish-battery.h
++++ b/include/hw/misc/goldfish-battery.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_MISC_GOLDFISH_BATTERY_H
++#define HW_MISC_GOLDFISH_BATTERY_H
++
++#include "hw/core/sysbus.h"
++
++#define TYPE_GOLDFISH_BATTERY "goldfish-battery"
++OBJECT_DECLARE_SIMPLE_TYPE(GoldfishBatteryState, GOLDFISH_BATTERY)
++
++#define GOLDFISH_BATTERY_REGS_SIZE 0x1000
++
++#endif

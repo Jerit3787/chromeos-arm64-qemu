@@ -7,31 +7,53 @@ This is an experiment, not a product. It is not affiliated with Google, and **no
 
 ## What works
 
-Tested on one machine: Apple M4, 16 GB RAM, macOS 27, ChromeOS R158 with a rebuilt 5.15 kernel.
+Tested on one machine: Apple M4, 16 GB RAM, macOS 27, ChromeOS R158. There are two setups:
+
+| | Newer | Older |
+|---|---|---|
+| ChromeOS build | `rauru` (MT8196) | `cherry` (MT8195) |
+| Guest kernel | 6.6 | 5.15 |
+| QEMU | 11.2.0 | 11.1.3 |
+| Android draws with | the Mac's GPU (Venus → MoltenVK) | the CPU (Lavapipe) |
+| Start script | `start-rauru.sh` | `run-vm-gpu.sh` |
+
+The rest of this page is about the newer one.
 
 | | |
 |---|---|
 | ChromeOS desktop, WebGL, GPU rasterization | Works, through virgl → ANGLE → Metal |
-| `/dev/kvm` in the guest | Works (nested HVF, needs QEMU 11.1 and an M3 or later) |
-| Android boot | 26 s in the best case; did not finish in 8 minutes before the kernel change |
-| Play Store | Opens, signs in and draws its store page |
+| `/dev/kvm` in the guest | Works (nested HVF, needs QEMU 11.1 or newer and an M3 or later) |
+| Android | Ready 20 s after its VM starts (one measurement) |
+| Play Store and apps | The Play Store opens and signs in; TikTok plays videos |
+| Video decoding on the Mac | H.264, HEVC and VP9, through VideoToolbox; no AV1 or VP8 |
+| Sound | Works |
+| Battery | ChromeOS shows the Mac's battery |
+| TPM 2.0 and sign-in with a PIN | Works, with `swtpm` and a small helper |
 | Network in ChromeOS and Android | Works |
 
 Known limits:
 
-- Android draws with the CPU (Lavapipe), so expect 3D games to be slow.
-- The first Play Store page took about 6 minutes after sign-in, while Android was also installing apps.
-- Installing an app by hand, scrolling and games have not been tested.
-- MSAA is accepted but has no effect.
+- `virgl_render_server` crashed twice on the Mac with Android drawing on its GPU. The cause isn't known. A patch for MoltenVK
+  that should avoid it is included, but has not been tried with Android.
+- No hardware video encoding: ChromeOS's encoder for Android doesn't start.
+- A sound gap now and then is still possible; the fix has only been in use briefly.
+- Idle suspend has to be off: the VM froze when ChromeOS went to sleep by itself.
+- Games have not been tested. MSAA is accepted but has no effect.
+- The VM takes 7 GB. On a Mac with 16 GB, expect swapping.
 
 ## How it fits together
 
 ```
-Android app → ANGLE → Venus → crosvm → virgl_render_server → Lavapipe (CPU)      inside ChromeOS
-                                                                 │ window buffer
-ChromeOS browser and desktop → virgl ────────────────────────────┤
-                                                                 ▼
-QEMU virtio-gpu → virglrenderer → ANGLE → Metal → Cocoa window                   on the Mac
+Android app → ANGLE → Venus → crosvm → virgl_render_server → Venus (patched)     inside ChromeOS
+                                                                 │
+ChromeOS browser and desktop → virgl ───────────────┐            │
+                                                    ▼            ▼
+QEMU virtio-gpu → virglrenderer ─────────→ ANGLE → Metal ← MoltenVK              on the Mac
+                                                    │
+                                                    ▼
+                                               Cocoa window
+
+Android video → crosvm → libvda.so → mac-videod → virtio-serial → QEMU → VideoToolbox
 ```
 
 Android runs in its own VM inside ChromeOS, which is why nested virtualization matters.
@@ -40,35 +62,42 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 
 | Change | Where | Why |
 |---|---|---|
-| QEMU 11.1.3 with UTM's Cocoa/EGL/Metal display | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.1.3), [patch](patches/qemu-11.1.3-utm-display-port.patch) | Upstream has nested HVF but no accelerated display on macOS |
-| virglrenderer: ES 3.0 and MSAA fallbacks for Metal | [fork](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-msaa), [patch](patches/virglrenderer-metal-es30-msaa.patch) | Chrome needs ES 3.0 |
-| Guest kernel with large pages | [config](kernel/config-5.15.213-thp) | 4 KiB pages make nested HVF extremely slow |
-| Guest kernel: `udmabuf` keeps its memfd | [patch](patches/linux-5.15-udmabuf-keep-memfd.patch) | Fixes `Bad page cache ... still mapped when deleted` |
-| Lavapipe: real dma-buf size, upload to the host | [patch](patches/mesa-25.2.8-lavapipe-virtgpu.patch) | Android windows were missing, then black |
+| QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, video port, hardware ID | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS |
+| virglrenderer: ES 3.0, MSAA fallbacks and video frames for Metal | [fork](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-split-yuv), [patches](patches/) | Chrome needs ES 3.0; NV12 and YV12 need a texture per plane |
+| Guest kernel 6.6: config and four patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; two KVM bugs that stopped Android; battery charge |
+| Venus driver for hosts with MoltenVK | [patch](patches/mesa-25.2.8-venus-moltenvk.patch) | Shared pictures and fences, which macOS can't export |
+| minigbm: video buffers | [guest/minigbm](guest/minigbm) | Android's video frames got no buffer |
+| Video decoder for Android | [guest/mac-video](guest/mac-video) | There is no video hardware in the VM |
+| Android's memory and console | [guest/android-memory](guest/android-memory) | Small pages and a slow text console held Android up |
+| TPM with PinWeaver | [tpm](tpm) | ChromeOS offers no PIN without it |
 
-[docs/how-it-works.md](docs/how-it-works.md) explains the problems, the evidence and the fixes.
+[docs/how-it-works.md](docs/how-it-works.md) explains the problems, the evidence and the fixes. For the older setup see also the
+[11.1.3 branch](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.1.3) and the 5.15 and Lavapipe patches.
 
 ## Use it
 
-1. Build QEMU, the graphics libraries, the kernel and Lavapipe: [docs/building.md](docs/building.md).
+1. Build QEMU, the graphics libraries, the kernel and the guest programs: [docs/building.md](docs/building.md).
 2. Prepare your own ChromeOS disk image: [docs/guest-image.md](docs/guest-image.md). This is the hard part, and
    it is not a one-command process.
 3. Start it:
 
    ```bash
-   KERNEL=work/vmlinuz-r158-thp2.A ./run-vm-gpu.sh images/chromeos.bin chromeos
+   ./start-rauru.sh images/chromeos.bin chromeos
    ```
 
 Click the window to capture the mouse; Ctrl+Option+G releases it. `./vmctl.sh ssh chromeos` opens a shell if your
-image has sshd set up. Shut down from ChromeOS or with `shutdown -h now`; `./vmctl.sh stop` is like pulling the plug.
+image has sshd set up. Shut down from ChromeOS or with `shutdown -h now`; `./vmctl.sh stop chromeos` is like pulling the plug.
 
 | Variable | Default | |
 |---|---|---|
-| `GPU_PREFIX` | `/private/tmp/gpu-build/prefix` | Where QEMU and its libraries are installed |
-| `KERNEL` | `work/vmlinuz-r158-thp2.A` | Guest kernel |
-| `VM_MEM`, `VM_SMP` | `6G`, `8` | Android alone takes about 5.4 GB of address space |
-| `GPU_XRES`, `GPU_YRES` | `2560`, `1600` | Guest display size |
+| `VM_FILES` | `work/rauru-vm` | Folder with QEMU and its libraries |
+| `KERNEL` | `work/vmlinuz-r158-6.6.D` | Guest kernel |
+| `VM_MEM`, `VM_SMP` | `7G`, `8` | Android takes 4 GB of it |
 | `SSH_PORT` | `9555` | Port on 127.0.0.1 for SSH |
+| `TPM` | `1` | `0` starts without a TPM |
+
+The older setup starts with `KERNEL=work/vmlinuz-r158-thp2.A ./run-vm-gpu.sh images/chromeos.bin chromeos`; its settings are at the
+top of the script.
 
 ## Tests
 
@@ -77,7 +106,8 @@ See [tests/README.md](tests/README.md).
 ## License
 
 Scripts, tests and documentation: [MIT](LICENSE). Each patch follows the license of the project it changes: QEMU and
-Linux GPL-2.0, Mesa and virglrenderer MIT. The kernel config is derived from ChromiumOS's.
+Linux GPL-2.0, Mesa and virglrenderer MIT, MoltenVK Apache-2.0. The kernel configs are derived from ChromiumOS's.
+`tpm/pinweaver` and the `libvda_*.h` headers are ChromiumOS's, under the BSD license next to them.
 
 The QEMU display code comes from [UTM's QEMU fork](https://github.com/utmapp/qemu); credit for it belongs to the UTM
 authors. ANGLE, MoltenVK, libepoxy and Vulkan-Loader are also used from UTM's or osy's forks.

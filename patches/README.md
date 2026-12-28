@@ -2,10 +2,21 @@
 
 | File | Applies to |
 |---|---|
+| **Newer setup** | |
+| `qemu-11.2.0-utm-display-port.patch` | QEMU 11.2.0 |
+| `qemu-11.2.0-chromeos-hwid.patch` | the same, after the display patch |
+| `qemu-11.2.0-battery-video.patch` | the same, after the hardware ID patch |
+| `virglrenderer-split-yuv.patch` | utmapp/virglrenderer `macos-next` at `dd0652b`; includes `virglrenderer-metal-es30-msaa.patch` |
+| `linux-6.6-kvm-huge-pfnmap.patch`, `linux-6.6-kvm-scattered-pfnmap.patch`, `linux-6.6-udmabuf-keep-memfd.patch`, `linux-6.6-goldfish-battery-charge-now.patch` | ChromiumOS kernel 6.6, `release-R158-16868.B-chromeos-6.6` at `a904fa39a73f` |
+| `mesa-25.2.8-venus-moltenvk.patch` | Mesa 25.2.8 |
+| `moltenvk-b5680e3-missing-descriptor-set.patch` | utmapp/MoltenVK at `b5680e3`; optional, not tried with Android |
+| **Older setup** | |
 | `qemu-11.1.3-utm-display-port.patch` | QEMU 11.1.3 |
 | `virglrenderer-metal-es30-msaa.patch` | utmapp/virglrenderer `macos-next` at `dd0652b` |
 | `linux-5.15-udmabuf-keep-memfd.patch` | ChromiumOS kernel 5.15 (`d8271724728f`, 5.15.213) |
 | `mesa-25.2.8-lavapipe-virtgpu.patch` | Ubuntu 24.04's Mesa 25.2.8-0ubuntu0.24.04.5 |
 
-Apply with `patch -p1`. The first two are also branches on GitHub, linked from the main README.
+Apply with `patch -p1`. The QEMU and virglrenderer patches are also branches on GitHub, linked from the main README.
 None of them has been submitted upstream.
+
+5.15 has the bug that `linux-6.6-kvm-scattered-pfnmap.patch` fixes too, for GEM shmem buffers; there is no patch for it here.

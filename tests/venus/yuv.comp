@@ -1,0 +1,9 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D t;
+layout(binding = 1) writeonly buffer B { uint px[]; };
+layout(push_constant) uniform P { uint w, h; };
+void main() {
+   if (gl_GlobalInvocationID.x < w && gl_GlobalInvocationID.y < h)
+      px[gl_GlobalInvocationID.y * w + gl_GlobalInvocationID.x] = packUnorm4x8(textureLod(t, (vec2(gl_GlobalInvocationID.xy) + .5) / vec2(w, h), 0.));
+}

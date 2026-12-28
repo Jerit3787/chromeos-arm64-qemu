@@ -1,0 +1,42 @@
+KVM: accept tail pages of huge pages in PFNMAP mappings
+
+ChromeOS's 6.6 KVM takes a reference on the page behind a PFNMAP mapping and
+refuses the page if its count is zero. It looks at the count of the exact page,
+but the pages of a compound page after the first always have zero there; the
+reference count is in the head page. So a guest that touches a dma-buf made
+from huge pages (udmabuf over shmem or hugetlb) gets EFAULT from KVM_RUN.
+
+Take the reference on the folio. put_page(), used to drop it, does the same.
+
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -2771,6 +2771,7 @@
+ 	spinlock_t *ptl;
+ 	bool write_fault = kfp->flags & FOLL_WRITE;
+ 	struct page *page;
++	struct folio *folio;
+ 	int r;
+ 
+ 	r = follow_pte(vma->vm_mm, kfp->hva, &ptep, &ptl);
+@@ -2811,10 +2812,19 @@
+ 	/*
+ 	 * IO or PFNMAP mappings can be backed with valid struct pages but be
+ 	 * allocated without refcounting. We need to detect that to make sure we
+-	 * only pass refcounted pages to kvm_follow_refcounted_pfn.
++	 * only pass refcounted pages to kvm_follow_refcounted_pfn. The count of
++	 * a compound page is in its head page; the tail pages' own is zero.
+ 	 */
+-	if (get_page_unless_zero(page))
++	folio = page_folio(page);
++	if (folio_try_get(folio)) {
++		/* The folio can be split until the reference is taken. */
++		if (unlikely(page_folio(page) != folio)) {
++			folio_put(folio);
++			pte_unmap_unlock(ptep, ptl);
++			return -EAGAIN;
++		}
+ 		WARN_ON_ONCE(kvm_follow_refcounted_pfn(kfp, page) != pfn);
++	}
+ 
+ out:
+ 	pte_unmap_unlock(ptep, ptl);

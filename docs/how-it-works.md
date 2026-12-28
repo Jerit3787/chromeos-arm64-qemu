@@ -81,8 +81,76 @@ window captures the mouse.
 
 ## The clock was a day behind
 
-This kernel finds no hardware clock. The launcher now passes the Mac's time on the kernel command line, and
-`guest/init/zz-fixclock.conf` applies it. The script's logic has been tested in the guest, but not yet a full boot with it.
+Kernel 5.15 finds no hardware clock. The launcher now passes the Mac's time on the kernel command line, and
+`guest/init/zz-fixclock.conf` applies it. Kernel 6.6 has a driver for QEMU's clock and doesn't need this.
+
+# The newer setup: kernel 6.6 and the Mac's GPU
+
+## Android stopped 25 seconds after each start
+
+crosvm reported `vcpu hit unknown error: Bad address`. ChromeOS's 6.6 KVM had two bugs with memory that has no normal pages behind it, such as GPU
+buffers. Both are reproduced by `tests/venus/kvm-blob.c`:
+
+- It refused every page of a large page except the first (`linux-6.6-kvm-huge-pfnmap.patch`).
+- It mapped a scattered buffer as one contiguous block, so the guest used memory that wasn't its own (`linux-6.6-kvm-scattered-pfnmap.patch`).
+
+## Android could not use the Mac's GPU
+
+Mesa's Venus driver reaches the Mac's GPU through MoltenVK, but macOS has no dma-bufs and MoltenVK can't export fences, so importing window buffers
+failed and Android found no way to show a picture. The patched driver gives each shared picture a private copy on the Mac and copies
+it when the picture changes hands. Fences are exported by the guest's kernel instead. 200 blended layers took 3 ms, against 989 ms with Lavapipe.
+
+Two bugs in this patch were found later. A picture that was handed back undrawn came out magenta. And the driver was unloaded before its
+threads had ended, which crashed the render server (`tests/venus/thread-exit.c`).
+
+## Android slowed down after a minute
+
+At first all of its memory is in large pages. Then ChromeOS asks for memory back through the balloon, which breaks them up, and no free 2 MB blocks
+are left for new ones. Random access to small pages is thousands of times slower here (`tests/nested-memory`).
+
+**Fix:** a fixed size without a balloon, reserved in large pages when Android starts (`guest/android-memory`).
+
+| TikTok's first screen, first start after a boot, one run each | |
+|---|---|
+| Before (large pages were being repaired by hand during this run) | 84.5 s |
+| Fixed size | 28.3 s |
+| Fixed size, reserved at the start | 4.5 s |
+
+## Videos in Android
+
+There is no video hardware in the VM. ChromeOS's crosvm calls a library, `libvda.so`, for it. Ours sends the stream to a service, which passes it through
+a virtio-serial port to QEMU, and that uses VideoToolbox. Problems on the way:
+
+- **Closing a video restarted Android.** The library made a system call that crosvm's sandbox forbids. `vda-test -sandbox` checks for that.
+- **No pictures.** Android offers four 640x480 buffers before it knows the video's size, and crosvm passes them on late. The service now waits for
+  buffers of the right size (`vda-test -stale`).
+- **No buffers.** Android asks for NV12 buffers that can go to the display directly, which virtio-gpu doesn't have. minigbm refused them; the patched
+  one ignores that wish.
+- **Apps with their own decoder stayed blank.** They use YV12, which minigbm refused on virtio-gpu. The first repair handed out the buffers but
+  Chrome could not show them, and the whole screen went black. So test with Chrome (`tests/video/exo-yv12.c`), not only by making buffers.
+
+## Gaps in Android's sound
+
+**Cause:** Android's kernel printed its messages on a text console. crosvm adds one by itself, on an emulated serial port whose output ChromeOS throws
+away. Every letter leaves the nested VM twice, so one message held a processor up for about 45 ms. Android has 60 ms of
+sound in reserve, and starting an app prints several messages about denied permissions. Of four gaps recorded with `tests/audio/gap.py`, three came right
+after such a burst; the fourth is not explained.
+
+**Fix:** two lines in `guest/android-memory/arcvm_dev.conf`. It has to be `console=ttynull`; after `console=null` this kernel still takes the port
+from the device tree.
+
+| Six messages in a row (`tests/audio/kmsg-stall.sh`, two runs) | With console | Without |
+|---|---|---|
+| Time to print them | 209–386 ms | 0 ms |
+| Real-time threads held up at most | 36–132 ms | 1–8 ms |
+
+Android was ready 20 s after its start, against 44 s the time before (one start each).
+
+## TPM and PIN
+
+QEMU's `swtpm` support gives ChromeOS a TPM, but ChromeOS only offers a PIN if the chip has PinWeaver, Google's check that limits wrong guesses.
+`tpm/cros-tpm` sits between QEMU and swtpm, answers those commands with Google's own PinWeaver source, and sets the TPM up as a Chromebook's firmware would.
+It protects nothing from someone who can read the Mac's files.
 
 ## Debugging Android
 

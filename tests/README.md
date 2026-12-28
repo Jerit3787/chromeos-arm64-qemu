@@ -6,8 +6,17 @@
 | `virtio-gpu/test_scanout.py` | Mac | Scanout formats, sub-rectangles, scaling and disabling; opens windows and needs Screen Recording permission |
 | `lavapipe/dmabuf-height.c` | Linux arm64; the host-copy part needs a virtio-gpu guest | Lavapipe accepts unpadded dma-bufs, and its pictures reach the host |
 | `kernel/udmabuf-unmap.c` | The guest | A dma-buf stays valid after its memfd is closed. On an unfixed kernel this triggers a kernel BUG report, so use a throwaway VM |
+| `venus/vkprobe.c`, `fence-fd.c`, `yuv-import.c`, `thread-exit.c` | The guest | The Venus driver: drawing, fences, video frames, unloading. `vkprobe` needs `vert.h` and `frag.h` as below |
+| `venus/kvm-blob.c` | The guest | A KVM guest can use GPU memory; fails on an unpatched 6.6 kernel |
+| `video/mac-dec-test.sh` | Mac | The Mac's decoder gives the same pictures as ffmpeg's |
+| `video/exo-yv12.c` | The guest, with a desktop | Chrome shows YV12 and NV12 buffers as Android makes them; look for color bars |
+| `../guest/mac-video/vda-test.c`, `yv12-test.c` | The guest | The video library, also inside crosvm's sandbox rules; buffers for video frames |
+| `nested-memory/` | The guest | Speed of a nested VM with small and large pages. The scripts expect their files in `/tmp` and `/usr/local/nb` |
+| `audio/kmsg-stall.sh`, `kmsg-stall.c` | The guest | How long Android's kernel messages hold up its processors |
+| `audio/stalls.c` | The guest | Whether the VM's processors or the sound buffer run late |
+| `audio/gap.py` | Anywhere | Reads a kernel trace and shows what Android's processors did before a sound gap |
 
-The Mac tests boot a tiny guest program, not ChromeOS. They need Homebrew's `llvm`:
+The `virtio-gpu` tests boot a tiny guest program, not ChromeOS. They need Homebrew's `llvm`:
 
 ```bash
 QEMU_BIN=/path/to/qemu-system-aarch64 GPU_PREFIX=/path/to/prefix python3 tests/virtio-gpu/test_hostmem_map.py

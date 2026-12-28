@@ -1,0 +1,54 @@
+--- a/drivers/dma-buf/udmabuf.c
++++ b/drivers/dma-buf/udmabuf.c
+@@ -26,6 +26,9 @@
+ struct udmabuf {
+ 	pgoff_t pagecount;
+ 	struct page **pages;
++	/* The pages are only valid while the memfds exist */
++	struct file **files;
++	u32 nr_files;
+ 	struct sg_table *sg;
+ 	enum dma_data_direction sg_dir;
+ 	struct miscdevice *device;
+@@ -144,6 +147,9 @@
+ 
+ 	for (pg = 0; pg < ubuf->pagecount; pg++)
+ 		put_page(ubuf->pages[pg]);
++	while (ubuf->nr_files > 0)
++		fput(ubuf->files[--ubuf->nr_files]);
++	kfree(ubuf->files);
+ 	kfree(ubuf->pages);
+ 	kfree(ubuf);
+ }
+@@ -237,6 +243,12 @@
+ 		goto err;
+ 	}
+ 
++	ubuf->files = kcalloc(head->count, sizeof(*ubuf->files), GFP_KERNEL);
++	if (!ubuf->files) {
++		ret = -ENOMEM;
++		goto err;
++	}
++
+ 	pgbuf = 0;
+ 	for (i = 0; i < head->count; i++) {
+ 		ret = -EBADFD;
+@@ -263,7 +275,7 @@
+ 			}
+ 			ubuf->pages[pgbuf++] = page;
+ 		}
+-		fput(memfd);
++		ubuf->files[ubuf->nr_files++] = memfd;
+ 		memfd = NULL;
+ 	}
+ 
+@@ -289,6 +301,9 @@
+ 		put_page(ubuf->pages[--pgbuf]);
+ 	if (memfd)
+ 		fput(memfd);
++	while (ubuf->nr_files > 0)
++		fput(ubuf->files[--ubuf->nr_files]);
++	kfree(ubuf->files);
+ 	kfree(ubuf->pages);
+ 	kfree(ubuf);
+ 	return ret;
