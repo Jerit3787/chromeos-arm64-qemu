@@ -1,0 +1,481 @@
+diff -ru a/src/gallium/drivers/llvmpipe/lp_texture.c b/src/gallium/drivers/llvmpipe/lp_texture.c
+--- a/src/gallium/drivers/llvmpipe/lp_texture.c	2026-12-28 20:41:27
++++ b/src/gallium/drivers/llvmpipe/lp_texture.c	2026-12-28 20:53:55
+@@ -1374,6 +1374,37 @@
+ 
+ 
+ #if defined(HAVE_LIBDRM) && defined(HAVE_LINUX_UDMABUF_H)
++/* Map size bytes of fd, followed by LP_DMABUF_GUARD_SIZE of private memory. */
++static void *
++llvmpipe_map_dmabuf_guarded(int fd, size_t size)
++{
++   uint64_t page_size;
++   if (!os_get_page_size(&page_size))
++      page_size = 4096;
++   size = align64(size, page_size);
++
++   char *base = mmap(NULL, size + LP_DMABUF_GUARD_SIZE, PROT_READ | PROT_WRITE,
++                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++   if (base == MAP_FAILED)
++      return MAP_FAILED;
++
++   if (mmap(base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
++            fd, 0) == MAP_FAILED) {
++      munmap(base, size + LP_DMABUF_GUARD_SIZE);
++      return MAP_FAILED;
++   }
++   return base;
++}
++
++static void
++llvmpipe_unmap_dmabuf_guarded(void *addr, size_t size)
++{
++   uint64_t page_size;
++   if (!os_get_page_size(&page_size))
++      page_size = 4096;
++   munmap(addr, align64(size, page_size) + LP_DMABUF_GUARD_SIZE);
++}
++
+ static void*
+ llvmpipe_resource_alloc_udmabuf(struct llvmpipe_screen *screen,
+                                 struct llvmpipe_memory_allocation *alloc,
+@@ -1414,7 +1445,7 @@
+          goto fail;
+ 
+       struct pipe_memory_allocation *data =
+-         mmap(NULL, size, PROT_WRITE | PROT_READ, MAP_SHARED, mem_fd, 0);
++         llvmpipe_map_dmabuf_guarded(mem_fd, size);
+       if (data == MAP_FAILED)
+          goto fail;
+ 
+@@ -1500,7 +1531,7 @@
+       }
+ 
+       lseek(fd, 0, SEEK_SET);
+-      void *cpu_addr = mmap(0, mmap_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++      void *cpu_addr = llvmpipe_map_dmabuf_guarded(fd, mmap_size);
+       if (cpu_addr == MAP_FAILED) {
+          free(alloc);
+          *ptr = NULL;
+@@ -1544,7 +1575,7 @@
+    }
+ #if defined(HAVE_LIBDRM) && defined(HAVE_LINUX_UDMABUF_H)
+    else {
+-      munmap(alloc->cpu_addr, alloc->size);
++      llvmpipe_unmap_dmabuf_guarded(alloc->cpu_addr, alloc->size);
+       if (alloc->dmabuf_fd >= 0)
+          close(alloc->dmabuf_fd);
+       if (alloc->mem_fd >= 0)
+diff -ru a/src/gallium/drivers/llvmpipe/lp_texture.h b/src/gallium/drivers/llvmpipe/lp_texture.h
+--- a/src/gallium/drivers/llvmpipe/lp_texture.h	2026-12-28 20:41:27
++++ b/src/gallium/drivers/llvmpipe/lp_texture.h	2026-12-28 20:53:55
+@@ -129,6 +129,12 @@
+    struct pipe_box block_box;
+ };
+ 
++/* Private memory mapped after every dma-buf. The rasterizer accesses whole 4x4
++ * blocks, but a linear dma-buf need not contain the rows that pad the image
++ * height to 4; those accesses land here instead of past the mapping.
++ */
++#define LP_DMABUF_GUARD_SIZE (1024 * 1024)
++
+ struct llvmpipe_memory_allocation
+ {
+    int fd;
+diff -ru a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+--- a/src/gallium/frontends/lavapipe/lvp_device.c	2026-12-28 20:41:27
++++ b/src/gallium/frontends/lavapipe/lvp_device.c	2026-12-28 20:54:50
+@@ -38,6 +38,7 @@
+ #include "frontend/drisw_api.h"
+ 
+ #include "util/u_inlines.h"
++#include "util/log.h"
+ #include "util/os_file.h"
+ #include "util/os_memory.h"
+ #include "util/os_time.h"
+@@ -53,6 +54,15 @@
+ #include <sys/resource.h>
+ #endif
+ 
++#if defined(HAVE_LIBDRM) && DETECT_OS_LINUX
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include "drm-uapi/drm.h"
++#include "drm-uapi/virtgpu_drm.h"
++#define LVP_VIRTGPU 1
++#endif
++
+ #if DETECT_OS_ANDROID
+ #include "vk_android.h"
+ #endif
+@@ -1684,6 +1694,138 @@
+    simple_mtx_unlock(&queue->lock);
+ }
+ 
++/*
++ * virtio-gpu buffers. In a virtio-gpu guest, buffers shared with other
++ * processes are usually virtio-gpu resources: the CPU sees their guest pages,
++ * but the host GPU samples its own copy. Hardware drivers never write the guest
++ * pages; we do, so upload what a submit wrote before signalling it. Writes
++ * through storage image descriptors are not tracked.
++ */
++struct lvp_virtgpu_handle {
++   uint32_t handle;
++   uint32_t refs;
++};
++
++#ifdef LVP_VIRTGPU
++static int
++lvp_virtgpu_ioctl(int fd, unsigned long request, void *arg)
++{
++   int ret;
++   do {
++      ret = ioctl(fd, request, arg);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++   return ret;
++}
++#endif
++
++static void
++lvp_virtgpu_init(struct lvp_device *device)
++{
++   device->virtgpu_fd = -1;
++   simple_mtx_init(&device->virtgpu_lock, mtx_plain);
++   util_dynarray_init(&device->virtgpu_handles, NULL);
++   util_dynarray_init(&device->queue.virtgpu_dirty, NULL);
++#ifdef LVP_VIRTGPU
++   for (unsigned i = 128; i < 136 && device->virtgpu_fd < 0; i++) {
++      char path[32], name[16] = "";
++      snprintf(path, sizeof(path), "/dev/dri/renderD%u", i);
++      int fd = open(path, O_RDWR | O_CLOEXEC);
++      if (fd < 0)
++         continue;
++      struct drm_version version = {
++         .name = name,
++         .name_len = sizeof(name) - 1,
++      };
++      if (!lvp_virtgpu_ioctl(fd, DRM_IOCTL_VERSION, &version) &&
++          !strcmp(name, "virtio_gpu"))
++         device->virtgpu_fd = fd;
++      else
++         close(fd);
++   }
++#endif
++}
++
++static void
++lvp_virtgpu_finish(struct lvp_device *device)
++{
++   if (device->virtgpu_fd >= 0)
++      close(device->virtgpu_fd);
++   util_dynarray_fini(&device->queue.virtgpu_dirty);
++   util_dynarray_fini(&device->virtgpu_handles);
++   simple_mtx_destroy(&device->virtgpu_lock);
++}
++
++/* Returns 0 if the dma-buf is not a virtio-gpu buffer. */
++static UNUSED uint32_t
++lvp_virtgpu_import(struct lvp_device *device, int dmabuf_fd)
++{
++   uint32_t handle = 0;
++#ifdef LVP_VIRTGPU
++   if (device->virtgpu_fd < 0)
++      return 0;
++
++   /* Importing a dma-buf twice returns the same handle, hence the refs. */
++   simple_mtx_lock(&device->virtgpu_lock);
++   struct drm_prime_handle prime = { .fd = dmabuf_fd };
++   if (!lvp_virtgpu_ioctl(device->virtgpu_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime)) {
++      handle = prime.handle;
++      bool found = false;
++      util_dynarray_foreach(&device->virtgpu_handles, struct lvp_virtgpu_handle, it) {
++         if (it->handle == handle) {
++            it->refs++;
++            found = true;
++            break;
++         }
++      }
++      if (!found) {
++         struct lvp_virtgpu_handle entry = { handle, 1 };
++         util_dynarray_append(&device->virtgpu_handles, struct lvp_virtgpu_handle, entry);
++      }
++   }
++   simple_mtx_unlock(&device->virtgpu_lock);
++#endif
++   return handle;
++}
++
++static void
++lvp_virtgpu_release(struct lvp_device *device, uint32_t handle)
++{
++#ifdef LVP_VIRTGPU
++   if (!handle)
++      return;
++
++   simple_mtx_lock(&device->virtgpu_lock);
++   util_dynarray_foreach(&device->virtgpu_handles, struct lvp_virtgpu_handle, it) {
++      if (it->handle != handle)
++         continue;
++      if (--it->refs == 0) {
++         struct drm_gem_close gem_close = { .handle = handle };
++         lvp_virtgpu_ioctl(device->virtgpu_fd, DRM_IOCTL_GEM_CLOSE, &gem_close);
++         *it = util_dynarray_pop(&device->virtgpu_handles, struct lvp_virtgpu_handle);
++      }
++      break;
++   }
++   simple_mtx_unlock(&device->virtgpu_lock);
++#endif
++}
++
++static void
++lvp_virtgpu_upload(struct lvp_device *device, struct lvp_image *image)
++{
++#ifdef LVP_VIRTGPU
++   struct drm_virtgpu_3d_transfer_to_host transfer = {
++      .bo_handle = image->virtgpu_handle,
++      .box = {
++         .w = image->vk.extent.width,
++         .h = image->vk.extent.height,
++         .d = 1,
++      },
++   };
++   if (lvp_virtgpu_ioctl(device->virtgpu_fd, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &transfer))
++      mesa_logw_once("lavapipe: virtio-gpu upload failed: %s", strerror(errno));
++#endif
++}
++
+ static VkResult
+ lvp_queue_submit(struct vk_queue *vk_queue,
+                  struct vk_queue_submit *submit)
+@@ -1728,6 +1870,15 @@
+    if (submit->command_buffer_count > 0)
+       queue->ctx->flush(queue->ctx, &queue->last_fence, 0);
+ 
++   if (queue->virtgpu_dirty.size) {
++      if (queue->last_fence)
++         queue->device->pscreen->fence_finish(queue->device->pscreen, NULL,
++                                              queue->last_fence, OS_TIMEOUT_INFINITE);
++      util_dynarray_foreach(&queue->virtgpu_dirty, struct lvp_image *, image)
++         lvp_virtgpu_upload(queue->device, *image);
++      util_dynarray_clear(&queue->virtgpu_dirty);
++   }
++
+    for (uint32_t i = 0; i < submit->signal_count; i++) {
+       struct lvp_pipe_sync *sync =
+          vk_sync_as_lvp_pipe_sync(submit->signals[i].sync);
+@@ -1836,6 +1987,7 @@
+       vk_free(&device->vk.alloc, device);
+       return result;
+    }
++   lvp_virtgpu_init(device);
+ 
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, physical_device->drv_options[MESA_SHADER_FRAGMENT], "dummy_frag");
+    struct pipe_shader_state shstate = {0};
+@@ -1904,6 +2056,7 @@
+    pipe_resource_reference(&device->zero_buffer, NULL);
+ 
+    lvp_queue_finish(&device->queue);
++   lvp_virtgpu_finish(device);
+    vk_device_finish(&device->vk);
+    vk_free(&device->vk.alloc, device);
+ }
+@@ -2058,6 +2211,7 @@
+ 
+    mem->memory_type = LVP_DEVICE_MEMORY_TYPE_DEFAULT;
+    mem->backed_fd = -1;
++   mem->virtgpu_handle = 0;
+    mem->size = pAllocateInfo->allocationSize;
+ 
+ #if DETECT_OS_ANDROID
+@@ -2098,6 +2252,8 @@
+          error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          goto fail;
+       }
++      if (dmabuf)
++         mem->virtgpu_handle = lvp_virtgpu_import(device, import_info->fd);
+       if (export_info && export_info->handleTypes == import_info->handleType) {
+          mem->backed_fd = import_info->fd;
+       }
+@@ -2164,6 +2320,8 @@
+    if (mem == NULL)
+       return;
+ 
++   lvp_virtgpu_release(device, mem->virtgpu_handle);
++
+    if (mem->memory_type != LVP_DEVICE_MEMORY_TYPE_USER_PTR)
+       device->pscreen->unmap_memory(device->pscreen, mem->pmem);
+ 
+@@ -2464,6 +2622,17 @@
+       }
+ 
+       assert(mem);
++      /* Only dma-buf mappings have a guard for the unreported padding rows. */
++      if (image->dmabuf_tail &&
++          mem->memory_type != LVP_DEVICE_MEMORY_TYPE_DMA_BUF &&
++          mem_offset + image->size + image->dmabuf_tail > mem->size) {
++         if (status)
++            *status->pResult = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      }
++      if (image->dmabuf_tight && mem_offset == 0)
++         image->virtgpu_handle = mem->virtgpu_handle;
++
+       uint64_t offset_B = 0;
+       VkResult result;
+       if (image->disjoint) {
+diff -ru a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c	2026-12-28 20:53:55
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c	2026-12-28 20:54:23
+@@ -1726,8 +1726,11 @@
+    memset(state->framebuffer.cbufs, 0, sizeof(state->framebuffer.cbufs));
+    for (unsigned i = 0; i < info->colorAttachmentCount; i++) {
+       render_att_init(&state->color_att[i], &info->pColorAttachments[i], state->poison_mem, false);
++      if (state->color_att[i].resolve_imgv)
++         lvp_image_mark_written(state->device, (struct lvp_image *)state->color_att[i].resolve_imgv->image);
+       if (state->color_att[i].imgv) {
+          struct lvp_image_view *imgv = state->color_att[i].imgv;
++         lvp_image_mark_written(state->device, (struct lvp_image *)imgv->image);
+          add_img_view_surface(state, imgv,
+                               state->framebuffer.layers);
+          if (state->forced_sample_count && imgv->image->vk.samples == 1)
+@@ -2270,6 +2273,7 @@
+ {
+    const struct VkCopyBufferToImageInfo2 *copycmd = cmd->u.copy_buffer_to_image2.copy_buffer_to_image_info;
+    LVP_FROM_HANDLE(lvp_image, dst_image, copycmd->dstImage);
++   lvp_image_mark_written(state->device, dst_image);
+ 
+    for (uint32_t i = 0; i < copycmd->regionCount; i++) {
+       const VkBufferImageCopy2 *region = &copycmd->pRegions[i];
+@@ -2381,6 +2385,7 @@
+    const struct VkCopyImageInfo2 *copycmd = cmd->u.copy_image2.copy_image_info;
+    LVP_FROM_HANDLE(lvp_image, src_image, copycmd->srcImage);
+    LVP_FROM_HANDLE(lvp_image, dst_image, copycmd->dstImage);
++   lvp_image_mark_written(state->device, dst_image);
+ 
+    for (uint32_t i = 0; i < copycmd->regionCount; i++) {
+       const VkImageCopy2 *region = &copycmd->pRegions[i];
+@@ -2481,6 +2486,7 @@
+    VkBlitImageInfo2 *blitcmd = cmd->u.blit_image2.blit_image_info;
+    LVP_FROM_HANDLE(lvp_image, src_image, blitcmd->srcImage);
+    LVP_FROM_HANDLE(lvp_image, dst_image, blitcmd->dstImage);
++   lvp_image_mark_written(state->device, dst_image);
+ 
+    struct pipe_blit_info info = {
+       .src.resource = src_image->planes[0].bo,
+@@ -3064,6 +3070,7 @@
+                                      struct rendering_state *state)
+ {
+    LVP_FROM_HANDLE(lvp_image, image, cmd->u.clear_color_image.image);
++   lvp_image_mark_written(state->device, image);
+ 
+    enum pipe_format format = image->planes[0].bo->format;
+    const struct util_format_description *desc = util_format_description(format);
+@@ -3203,6 +3210,7 @@
+    VkResolveImageInfo2 *resolvecmd = cmd->u.resolve_image2.resolve_image_info;
+    LVP_FROM_HANDLE(lvp_image, src_image, resolvecmd->srcImage);
+    LVP_FROM_HANDLE(lvp_image, dst_image, resolvecmd->dstImage);
++   lvp_image_mark_written(state->device, dst_image);
+ 
+    struct pipe_blit_info info = {0};
+    info.src.resource = src_image->planes[0].bo;
+diff -ru a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+--- a/src/gallium/frontends/lavapipe/lvp_image.c	2026-12-28 20:41:27
++++ b/src/gallium/frontends/lavapipe/lvp_image.c	2026-12-28 20:53:55
+@@ -177,6 +177,30 @@
+                                                            &whandle,
+                                                            PIPE_HANDLE_USAGE_EXPLICIT_FLUSH);
+          image->planes[p].size = whandle.size;
++
++         image->dmabuf_tight =
++            image->plane_count == 1 && pCreateInfo->arrayLayers == 1 &&
++            pCreateInfo->imageType == VK_IMAGE_TYPE_2D && !image->offset &&
++            whandle.stride == util_format_get_stride(template.format,
++                                                     template.width0);
++
++         /* llvmpipe pads the height to whole 4x4 blocks, but other dma-buf
++          * allocators do not. Report the real size, so that their buffers can
++          * be imported; the dma-buf mapping has a guard for the padding rows.
++          */
++         if (!android_surface && image->plane_count == 1 &&
++             pCreateInfo->arrayLayers == 1 && !whandle.array_stride &&
++             !whandle.image_stride && !image->offset &&
++             (image->vk.external_handle_types &
++              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
++            const uint64_t size = (uint64_t)whandle.stride *
++               util_format_get_nblocksy(template.format, template.height0);
++            if (size < whandle.size &&
++                whandle.size - size <= LP_DMABUF_GUARD_SIZE) {
++               image->planes[p].size = size;
++               image->dmabuf_tail = whandle.size - size;
++            }
++         }
+       } else
+ #endif
+       {
+diff -ru a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+--- a/src/gallium/frontends/lavapipe/lvp_private.h	2026-12-28 20:41:27
++++ b/src/gallium/frontends/lavapipe/lvp_private.h	2026-12-28 20:53:55
+@@ -198,6 +198,8 @@
+    struct pipe_fence_handle *last_fence;
+    void *state;
+    struct util_dynarray pipeline_destroys;
++   /* struct lvp_image *: virtio-gpu images written by the current submit */
++   struct util_dynarray virtgpu_dirty;
+    simple_mtx_t lock;
+ };
+ 
+@@ -232,8 +234,14 @@
+    radix_sort_vk_t *radix_sort;
+    simple_mtx_t radix_sort_lock;
+    struct vk_acceleration_structure_build_args accel_struct_args;
++
++   /* virtio-gpu render node, or -1, and the GEM handles open on it */
++   int virtgpu_fd;
++   simple_mtx_t virtgpu_lock;
++   struct util_dynarray virtgpu_handles;
+ };
+ 
++
+ void lvp_device_get_cache_uuid(void *uuid);
+ 
+ enum lvp_device_memory_type {
+@@ -253,6 +261,7 @@
+    void *                                       map;
+    enum lvp_device_memory_type memory_type;
+    int                                          backed_fd;
++   uint32_t                                     virtgpu_handle;
+ #if DETECT_OS_ANDROID
+    struct AHardwareBuffer *android_hardware_buffer;
+ #endif
+@@ -293,11 +302,30 @@
+    struct vk_image vk;
+    VkDeviceSize offset;
+    VkDeviceSize size;
++   /* Bytes the rasterizer may access past size; memory must be guarded. */
++   VkDeviceSize dmabuf_tail;
++   /* Rows are tightly packed, as virtio-gpu transfers require. */
++   bool dmabuf_tight;
++   /* GEM handle on lvp_device::virtgpu_fd of the bound memory, or 0. */
++   uint32_t virtgpu_handle;
+    uint32_t alignment;
+    bool disjoint;
+    uint8_t plane_count;
+    struct lvp_image_plane planes[3];
+ };
++
++/* Called with the queue lock held, while executing a submit. */
++static inline void
++lvp_image_mark_written(struct lvp_device *device, struct lvp_image *image)
++{
++   if (!image->virtgpu_handle)
++      return;
++   util_dynarray_foreach(&device->queue.virtgpu_dirty, struct lvp_image *, it) {
++      if (*it == image)
++         return;
++   }
++   util_dynarray_append(&device->queue.virtgpu_dirty, struct lvp_image *, image);
++}
+ 
+ struct lvp_image_view {
+    struct vk_image_view vk;

@@ -1,0 +1,13 @@
+# Disk images hold accounts and Google's software; keys and logs are private.
+/images/
+/work/
+/logs/
+/run/
+/testing_rsa*
+*.bin
+*.img
+*.qcow2
+*.so
+*.png
+__pycache__/
+.DS_Store
