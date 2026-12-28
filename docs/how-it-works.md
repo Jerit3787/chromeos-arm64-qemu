@@ -82,7 +82,7 @@ window captures the mouse.
 ## The clock was a day behind
 
 This kernel finds no hardware clock. The launcher now passes the Mac's time on the kernel command line, and
-`guest/init/zz-fixclock.conf` applies it.
+`guest/init/zz-fixclock.conf` applies it. The script's logic has been tested in the guest, but not yet a full boot with it.
 
 ## Debugging Android
 

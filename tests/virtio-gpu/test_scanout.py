@@ -183,7 +183,9 @@ class Scanout(unittest.TestCase):
     def test_resizable_window_size_is_reported_at_startup(self):
         v = self.vm(zoom=True)
         self.change_screen(v)
-        self.assertEqual(self.preferred_size(v), (640, 480))
+        shown = v.window()[:2]
+        self.assertIn(shown, [(640, 480), (320, 240)])  # Retina, or moved to a non-Retina display
+        self.assertEqual(self.preferred_size(v), shown)
 
     def check_disable(self, metal):
         v = self.vm()
