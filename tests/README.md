@@ -22,6 +22,7 @@
 | `venus/shared-keep.c` | The guest | A shared picture that is never handed back, as with WebGL in Android, still gets every drawing |
 | `venus/lazy-msaa.c`, `webgl-msaa.c` | The guest | Smooth edges as Android's WebGL draws them: the memory for them, and the drawing with Chrome's own ANGLE. `webgl-msaa` cases 3 to 5 pass; 0 to 2 (no samples) still fail |
 | `venus/shared-wait.c`, `idle-wait.c` | The guest | Waiting for the GPU always ends, and not before the picture is complete |
+| `venus/start-many.c` | Mac | Starting a program's graphics always works, thousands of times |
 | `venus/kvm-blob.c` | The guest | A KVM guest can use GPU memory; fails on an unpatched 6.6 kernel |
 | `video/mac-dec-test.sh` | Mac | The Mac's decoder gives the same pictures as ffmpeg's |
 | `video/mac-enc-test.sh` | Mac | The Mac's encoder: every picture comes out, in order, close to the original, at the asked rate. Needs the QEMU source |
@@ -56,6 +57,12 @@ python3 tests/qemu/notify-lock.py work/rauru-vm/bin/qemu-system-aarch64 work/vml
 ```
 
 `VIRGL_SRC` is the source with its `build` folder.
+
+```bash
+cc -I "$PREFIX/include/virgl" -o start-many tests/venus/start-many.c work/rauru-vm/lib/libvirglrenderer.1.dylib
+V=$PWD/work/rauru-vm; DYLD_FRAMEWORK_PATH=$V/Frameworks DYLD_LIBRARY_PATH=$V/lib RENDER_SERVER_EXEC_PATH=$V/libexec/virgl_render_server \
+  VK_DRIVER_FILES=$V/moltenvk/icd.json ./start-many 15 1
+```
 
 The `input` tests need the QEMU source:
 

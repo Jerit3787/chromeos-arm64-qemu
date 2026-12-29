@@ -135,6 +135,21 @@ A game in Android runs as before with Linux open next to it: 50–53 updates per
 With the memory full of cache, the old helper reserved 64 of 256 MB. The new one got everything in 15 of 16 runs
 (`tests/android-memory/reserve-two.c`), before the change for 8 GB.
 
+## A program's graphics sometimes didn't start
+
+About 1 in 200 programs got `VK_ERROR_OUT_OF_HOST_MEMORY` at the start, and the Mac's log said `failed to get reply of blob 0`.
+
+**Cause:** virglrenderer's render server makes a socket for each program, sends one end to QEMU and closes its own copy at once. For a moment only the message holds
+the socket. macOS can then take it for garbage and disconnect it.
+
+**Fix:** the server keeps its copy until QEMU's next request (`virglrenderer-context-handover.patch`).
+
+| Starts that failed | Before | After |
+|---|---|---|
+| On the Mac without a VM (`tests/venus/start-many.c`) | 84 of 4043 | 0 of 3727 |
+| The same while other sockets are handed over | 859 of 5087 | 0 of 3954 |
+| Small Vulkan programs in ChromeOS, three at a time | 12 of 2223 | 0 of 2208 |
+
 ## The first Linux app after a restart didn't open
 
 Its icon stayed busy forever. Chrome 158 has two bugs when an app from the launcher, not the Terminal, is the first to start Linux:
