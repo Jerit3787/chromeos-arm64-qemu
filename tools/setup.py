@@ -24,7 +24,7 @@ class Failure(Exception): pass
 def say(*a): print(*a, flush=True)
 _last = [0.0]
 def progress(part, detail):
-    if part >= 1 or time.monotonic() - _last[0] > .2: _last[0] = time.monotonic(); say(f'@progress {min(part, 1):.3f} {detail}')
+    if part >= 1 or time.monotonic() - _last[0] > .2: _last[0] = time.monotonic(); say(f'@progress {min(part, 1):.3f} {int(min(part, 1) * 100)}% · {detail}')
 
 
 def check_mac():
@@ -44,6 +44,20 @@ def good(path, src, detail):
         while b := f.read(4 << 20): h.update(b); n += len(b); progress(n / src['size'], detail)
     return h.hexdigest() == src['sha256']
 
+def time_left(seconds):
+    if seconds < 60: return 'less than a minute left'
+    n, unit = (round(seconds / 60), 'minute') if seconds < 5400 else (round(seconds / 3600), 'hour')
+    return f"about {n} {unit}{'s' * (n != 1)} left"
+
+class Pace:
+    """Says how a download is doing. The speed is that of the last 10 seconds."""
+    def __init__(self, total): self.total, self.seen = total, []
+    def text(self, now, size):
+        self.seen = [x for x in self.seen if x[0] >= now - 10] + [(now, size)]; (t, n), out = self.seen[0], f'{size / 1e9:.2f} of {self.total / 1e9:.2f} GB'
+        if now - t < 2: return out                                                # too early to tell
+        speed = (size - n) / (now - t)
+        return f'{out}, {speed / 1e6:.1f} MB/s, {time_left((self.total - size) / speed)}' if speed >= 1000 else out + ', waiting for the connection'
+
 def download(src):
     name = unquote(src['url'].rsplit('/', 1)[1]); folder = HOME / 'work/download'; file, part = folder / name, folder / (name + '.part'); total = src['size']
     for f in ([HOME / src['local']] if src.get('local') else []) + [file]:
@@ -51,9 +65,10 @@ def download(src):
     folder.mkdir(parents=True, exist_ok=True)
     if part.exists() and part.stat().st_size >= total: part.unlink()              # nothing left to resume
     p = subprocess.Popen(['/usr/bin/curl', '-fsSL', '--retry', '5', '--connect-timeout', '20', '--speed-limit', '1000', '--speed-time', '60', '-C', '-', '-o', str(part), src['url']], stderr=subprocess.PIPE, text=True)
+    pace = Pace(total)
     try:
         while p.poll() is None:
-            n = part.stat().st_size if part.exists() else 0; progress(n / total, f'{n / 1e9:.2f} of {total / 1e9:.2f} GB'); time.sleep(.1)
+            n = part.stat().st_size if part.exists() else 0; progress(n / total, pace.text(time.monotonic(), n)); time.sleep(.1)
     finally:
         if p.poll() is None: p.terminate(); p.wait()                              # what is there is kept, for the next try
     if p.returncode: raise Failure('The download stopped. Check the internet connection and try again; it goes on where it stopped.\n' + p.stderr.read().strip()[:200])

@@ -51,6 +51,20 @@ class T(unittest.TestCase):
         self.source('0' * 64); r = self.run_(); self.assertNotEqual(r.returncode, 0); self.assertIn('@error', r.stdout); self.assertFalse(self.image.exists()); self.assertEqual(self.run_('--check').returncode, 1)
     def test_resumes_a_download(self):
         part = self.home / 'work/download' / 'os image.zip.part'; part.parent.mkdir(parents=True); part.write_bytes(self.zip.read_bytes()[:1000]); r = self.run_(); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    def test_percentage(self):
+        lines = [l.split(' ', 2) for l in self.run_().stdout.splitlines() if l.startswith('@progress')]; self.assertTrue(lines)
+        for _, part, text in lines: self.assertRegex(text, r'^\d+% · \S'); self.assertAlmostEqual(int(text.split('%')[0]), float(part) * 100, delta=1.1)
+        self.assertTrue(any(t.startswith('100% · Unpacking') for *_, t in lines), lines)
+    def test_speed_and_time_left(self):
+        import setup
+        p = setup.Pace(1000e6); self.assertEqual(p.text(0, 100e6), '0.10 of 1.00 GB')                      # already there from an earlier try: not speed
+        for t in range(1, 11): x = p.text(t, 100e6 + t * 5e6)
+        self.assertEqual(x, '0.15 of 1.00 GB, 5.0 MB/s, about 3 minutes left')
+        for t in range(11, 31): x = p.text(t, 150e6 + (t - 10) * 20e6)                                      # faster now: only the last seconds count
+        self.assertEqual(x, '0.55 of 1.00 GB, 20.0 MB/s, less than a minute left')
+        for t in range(31, 51): x = p.text(t, 550e6)
+        self.assertEqual(x, '0.55 of 1.00 GB, waiting for the connection')
+        self.assertEqual([setup.time_left(s) for s in (20, 61, 600, 7300)], ['less than a minute left', 'about 1 minute left', 'about 10 minutes left', 'about 2 hours left'])
     def test_no_network(self):
         self.zip.unlink(); r = self.run_(); self.assertNotEqual(r.returncode, 0); self.assertIn('@error', r.stdout); self.assertNotIn('Traceback', r.stderr)
 unittest.main()
