@@ -1,7 +1,5 @@
 # Building
 
-This describes the newer setup (QEMU 11.2.0, kernel 6.6). What differs for the older one is at the end.
-
 These are the settings used for the tested build, taken from its build files. The whole sequence has not been
 repeated from scratch on a clean machine.
 
@@ -116,6 +114,8 @@ minigbm is patched as a binary, taken from your own image. The script stops if i
 python3 guest/minigbm/patch.py libminigbm.so.1.0.0 patched.so
 ```
 
+Android's kernel is patched in the same way, but by `tools/guest_update.py` when it installs the pack, so the kernel itself isn't in the pack.
+
 ## The driver pack
 
 `tools/setup.py` and the app put one folder, `work/guest-pack`, into ChromeOS. `guest/pack.json` lists what is in it. Collect the programs in a folder
@@ -127,7 +127,7 @@ such as `work/guest-bin`:
 | `modules/` | The kernel's `lib/modules/6.6.147-thp`, after `depmod` as described above |
 | `wrappers/virgl_render_server`, `wrappers/arc-prepare-host-generated-dir` | `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o OUT main.go` in the folders in `guest/wrappers` |
 | `libminigbm.so`, and in `mesa/` `libEGL.so.1.4.0`, `libGLESv2.so.2.1.0`, `libglapi.so.0.0.0`, `virtio_gpu_dri.so` | `tools/collect_libs.py`, see below |
-| In `mesa/`: `libxshmfence.so.1.0.0`, `libedit.so.2.0.72`, `libffi.so.8.1.4`, `libstdc++.so.6.0.33` | Ubuntu 24.04 arm64: `libxshmfence1`, `libedit2`, `libffi8`, `libstdc++6`. Only the first is needed by the files above; the others are left from Lavapipe |
+| In `mesa/`: `libxshmfence.so.1.0.0`, `libedit.so.2.0.72`, `libffi.so.8.1.4`, `libstdc++.so.6.0.33` | Ubuntu 24.04 arm64: `libxshmfence1`, `libedit2`, `libffi8`, `libstdc++6`. Only the first is needed by the files above; the others are left over |
 
 Chrome's OpenGL files come from an R129 `arm64-generic` ChromiumOS VM image (`gs://chromiumos-image-archive/arm64-generic-vm-public/`), and minigbm from
 the ChromeOS image that `guest/source.json` names. Unpack both, then:
@@ -151,43 +151,3 @@ app/build.sh
 
 This makes `ChromeOS VM.app` in the project's folder. It needs Xcode's command line tools and is signed only for your own Mac. The programs from
 Homebrew that it needs are listed in `tools/setup.py`; it says so if one is missing.
-
-# The older setup
-
-QEMU: branch [`utm-cocoa-egl-11.1.3`](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.1.3), or upstream 11.1.3 plus the patch; same options.
-virglrenderer: branch [`metal-es30-msaa`](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-msaa). `run-vm-gpu.sh` expects the prefix
-`/private/tmp/gpu-build/prefix`; set `GPU_PREFIX` to use another. macOS can clear `/private/tmp`, so choose another place or keep a copy.
-
-## Kernel 5.15
-
-Source: ChromiumOS `third_party/kernel`, 5.15 branch, commit `d8271724728f` (5.15.213, the R158 kernel).
-
-```bash
-patch -p1 < linux-5.15-udmabuf-keep-memfd.patch
-cp config-5.15.213-thp .config
-make ARCH=arm64 LLVM=1 olddefconfig
-make ARCH=arm64 LLVM=1 -j"$(nproc)" Image modules
-```
-
-`KERNEL` is the raw `Image`. Compared with Google's config, large pages are on, and debug info, BTF and the 32-bit vDSO
-are off. It was built with Debian's clang 19.
-
-Install the modules in the guest's `/lib/modules/5.15.213-thp` and run **ChromeOS's own** `depmod`. Debian's wrote an empty
-`modules.dep` for `.ko.gz` files, and the guest then had no network.
-
-## Lavapipe
-
-ChromeOS's render server loaded Ubuntu 24.04's Lavapipe here, so the patch is built against that package in an Ubuntu
-24.04 arm64 chroot (`apt-get source mesa`, LLVM 20):
-
-```bash
-patch -p1 < mesa-25.2.8-lavapipe-virtgpu.patch
-meson setup bld --prefix=/usr --libdir=lib64 -Dbuildtype=release -Db_ndebug=true \
-  -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe -Dplatforms=x11,wayland -Dllvm=enabled -Dshared-llvm=enabled \
-  -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
-  -Dgallium-va=disabled -Dgallium-rusticl=false -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled
-ninja -C bld src/gallium/targets/lavapipe/libvulkan_lvp.so
-```
-
-Ubuntu 24.04's Meson was too old for this source; Meson 1.7 worked. Strip the library, then install it as
-`/usr/lib64/libvulkan_lvp.so` in the guest. Its dependencies, including LLVM 20, must be there too.

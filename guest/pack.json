@@ -1,4 +1,4 @@
-{"version": "2026.12.29",
+{"version": "2026.12.29-2",
  "files": [
   {"from": "bin/libvda.so", "to": "/usr/lib64/libvda.so", "mode": "755", "label": "cros_system_file"},
   {"from": "bin/libminigbm.so", "to": "/usr/lib64/libminigbm.so.1.0.0", "mode": "755", "label": "cros_system_file"},
@@ -43,6 +43,8 @@
   {"file": "/etc/ui_use_flags.txt", "find": "vulkan_chrome\n", "put": ""},
   {"file": "/etc/chrome_dev.conf", "append": "\n--ignore-gpu-blocklist\n"},
   {"file": "/usr/sbin/cros_config_setup", "find": "CONFIG_INDEX=\"$(crosid -f CONFIG_INDEX)\"", "put": "CONFIG_INDEX=\"${CROS_CONFIG_INDEX:-0}\""}],
+ "patches": [
+  {"file": "/opt/google/vms/android/vmlinux", "with": "android-kernel/patch.py"}],
  "wrap": [
   {"from": "bin/wrappers/virgl_render_server", "to": "/usr/libexec/virgl_render_server"},
   {"from": "bin/wrappers/arc-prepare-host-generated-dir", "to": "/usr/sbin/arc-prepare-host-generated-dir"},

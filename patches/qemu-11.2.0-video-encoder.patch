@@ -1,0 +1,740 @@
+From b440f11425cf30fbeae2c7d0737dce0e67ad7a2f Mon Sep 17 00:00:00 2001
+From: Jerit3787 <64518580+Jerit3787@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:53:17 +0800
+Subject: [PATCH] mac-video-port: encode H.264 with VideoToolbox
+
+Sessions of the port can now encode as well: the guest sends NV12
+pictures and gets Annex B H.264 back, with the parameter sets in front of
+each key frame. Encoders are opened on their session's queue, as that
+takes a while. A guest that doesn't know the new messages ignores the
+one that announces the encoder.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ hw/char/mac-video-enc.c   | 388 ++++++++++++++++++++++++++++++++++++++
+ hw/char/mac-video-enc.h   |  36 ++++
+ hw/char/mac-video-port.c  | 131 +++++++++++--
+ hw/char/mac-video-proto.h |  22 ++-
+ hw/char/meson.build       |   2 +-
+ 5 files changed, 561 insertions(+), 18 deletions(-)
+ create mode 100644 hw/char/mac-video-enc.c
+ create mode 100644 hw/char/mac-video-enc.h
+
+diff --git a/hw/char/mac-video-enc.c b/hw/char/mac-video-enc.c
+new file mode 100644
+index 0000000..09837dd
+--- /dev/null
++++ b/hw/char/mac-video-enc.c
+@@ -0,0 +1,388 @@
++/*
++ * H.264 encoding with the Mac's VideoToolbox
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "mac-video-enc.h"
++#include <glib.h>
++#include <string.h>
++#include <VideoToolbox/VideoToolbox.h>
++
++#define MAX_DIM 4096
++#define TIMESCALE 90000
++
++typedef struct {
++    int32_t id;
++    bool key;
++    CVPixelBufferRef pic;
++} Pending;
++
++struct MacVideoEnc {
++    MveConfig c;
++    MveOutput output;
++    void *opaque;
++    VTCompressionSessionRef vt;
++    int64_t pts;
++
++    GMutex lock;     /* protects the rest */
++    GQueue pending;  /* what the encoder has and hasn't given back, oldest first */
++    bool failed;
++    GByteArray *out;
++};
++
++static bool set_num(MacVideoEnc *e, CFStringRef key, int64_t v)
++{
++    CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt64Type, &v);
++    OSStatus r = VTSessionSetProperty(e->vt, key, n);
++
++    CFRelease(n);
++    return !r;
++}
++
++static void free_pending(gpointer opaque)
++{
++    Pending *p = opaque;
++
++    CVPixelBufferRelease(p->pic);
++    g_free(p);
++}
++
++static void append_nal(GByteArray *a, const uint8_t *p, size_t len)
++{
++    static const uint8_t start[4] = { 0, 0, 0, 1 };
++
++    g_byte_array_append(a, start, 4);
++    g_byte_array_append(a, p, len);
++}
++
++static bool to_annex_b(GByteArray *a, CMSampleBufferRef sample, bool key)
++{
++    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
++    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
++    size_t len = block ? CMBlockBufferGetDataLength(block) : 0, sets = 0;
++    int size_len = 4;
++    g_autofree uint8_t *d = g_malloc(len + 1);
++
++    if (!len || CMBlockBufferCopyDataBytes(block, 0, len, d) ||
++        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &sets, &size_len)) {
++        return false;
++    }
++    for (size_t i = 0; key && i < sets; i++) {
++        const uint8_t *p;
++        size_t n;
++
++        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &p, &n, NULL, NULL)) {
++            return false;
++        }
++        append_nal(a, p, n);
++    }
++    for (size_t pos = 0; pos + size_len <= len;) {
++        size_t n = 0;
++
++        for (int i = 0; i < size_len; i++) {
++            n = n << 8 | d[pos++];
++        }
++        if (n > len - pos) {
++            return false;
++        }
++        append_nal(a, d + pos, n);
++        pos += n;
++    }
++    return true;
++}
++
++static bool is_key(CMSampleBufferRef sample)
++{
++    CFArrayRef a = CMSampleBufferGetSampleAttachmentsArray(sample, false);
++    CFBooleanRef not_sync;
++
++    if (!a || !CFArrayGetCount(a)) {
++        return true;
++    }
++    return !CFDictionaryGetValueIfPresent(CFArrayGetValueAtIndex(a, 0), kCMSampleAttachmentKey_NotSync,
++                                          (const void **)&not_sync) || !CFBooleanGetValue(not_sync);
++}
++
++static void vt_output(void *opaque, void *frame, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample)
++{
++    MacVideoEnc *e = opaque;
++    Pending *p;
++    bool key;
++
++    g_mutex_lock(&e->lock);
++    p = g_queue_peek_head(&e->pending);
++    if (status == kVTInvalidSessionErr || !p || p != frame || e->failed) {
++        /* mve_encode() and mve_flush() deal with what is left */
++        g_mutex_unlock(&e->lock);
++        return;
++    }
++    g_byte_array_set_size(e->out, 0);
++    key = sample && is_key(sample);
++    if (status || !sample || !to_annex_b(e->out, sample, key)) {
++        g_printerr("mac-video: can't encode a picture: %d, flags %#x\n", (int)status, (unsigned)flags);
++        e->failed = true;
++    } else {
++        e->output(e->opaque, p->id, key, e->out->data, e->out->len);
++        g_queue_pop_head(&e->pending);
++        free_pending(p);
++    }
++    g_mutex_unlock(&e->lock);
++}
++
++static void close_vt(MacVideoEnc *e)
++{
++    if (e->vt) {
++        VTCompressionSessionInvalidate(e->vt);
++        CFRelease(e->vt);
++        e->vt = NULL;
++    }
++}
++
++static void apply_rate(MacVideoEnc *e)
++{
++    const MveConfig *c = &e->c;
++    /* A limit can't be taken back, only raised. */
++    int64_t bytes = (c->cbr ? c->bitrate : c->peak > c->bitrate ? c->peak : INT32_MAX) / 8;
++    double seconds = 1;
++    CFNumberRef n[] = { CFNumberCreate(NULL, kCFNumberSInt64Type, &bytes),
++                        CFNumberCreate(NULL, kCFNumberDoubleType, &seconds) };
++    CFArrayRef a = CFArrayCreate(NULL, (const void **)n, 2, &kCFTypeArrayCallBacks);
++
++    set_num(e, kVTCompressionPropertyKey_ExpectedFrameRate, c->framerate);
++    set_num(e, kVTCompressionPropertyKey_AverageBitRate, c->bitrate);
++    VTSessionSetProperty(e->vt, kVTCompressionPropertyKey_DataRateLimits, a);
++    CFRelease(a);
++    CFRelease(n[0]);
++    CFRelease(n[1]);
++}
++
++static bool open_vt(MacVideoEnc *e)
++{
++    CFStringRef profiles[] = { kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel, kVTProfileLevel_H264_Main_AutoLevel,
++                               kVTProfileLevel_H264_High_AutoLevel };
++    CFDictionaryRef spec = CFDictionaryCreate(NULL,
++        (const void *[]){ kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder },
++        (const void *[]){ kCFBooleanTrue }, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    OSStatus r = VTCompressionSessionCreate(NULL, e->c.width, e->c.height, kCMVideoCodecType_H264, spec, NULL, NULL,
++                                            vt_output, e, &e->vt);
++
++    CFRelease(spec);
++    if (r) {
++        e->vt = NULL;
++        g_printerr("mac-video: can't open an encoder for %ux%u: %d\n", e->c.width, e->c.height, (int)r);
++        return false;
++    }
++    r = VTSessionSetProperty(e->vt, kVTCompressionPropertyKey_ProfileLevel, profiles[e->c.profile]);
++    if (r) {
++        g_printerr("mac-video: the encoder doesn't have H.264 profile %d: %d\n", e->c.profile, (int)r);
++        close_vt(e);
++        return false;
++    }
++    VTSessionSetProperty(e->vt, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
++    VTSessionSetProperty(e->vt, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
++    /* The guest asks for the key frames it wants. */
++    set_num(e, kVTCompressionPropertyKey_MaxKeyFrameInterval, INT32_MAX);
++    apply_rate(e);
++    return true;
++}
++
++static OSStatus submit(MacVideoEnc *e, Pending *p)
++{
++    CFDictionaryRef opts = NULL;
++    OSStatus r;
++    /* The guest's timestamps can be anything; the rate only depends on the frame rate that it gave. */
++    int64_t duration = MAX(TIMESCALE / e->c.framerate, 1);
++
++    if (p->key) {
++        opts = CFDictionaryCreate(NULL, (const void *[]){ kVTEncodeFrameOptionKey_ForceKeyFrame },
++                                  (const void *[]){ kCFBooleanTrue }, 1, &kCFTypeDictionaryKeyCallBacks,
++                                  &kCFTypeDictionaryValueCallBacks);
++    }
++    r = VTCompressionSessionEncodeFrame(e->vt, p->pic, CMTimeMake(e->pts, TIMESCALE), CMTimeMake(duration, TIMESCALE),
++                                        opts, p, NULL);
++    e->pts += duration;
++    if (opts) {
++        CFRelease(opts);
++    }
++    return r;
++}
++
++/* The encoder went away, e.g. because the Mac slept: get another and give it again what the old one hadn't finished. */
++static bool reopen(MacVideoEnc *e)
++{
++    g_autoptr(GPtrArray) todo = g_ptr_array_new();
++
++    close_vt(e); /* no more output after this */
++    g_mutex_lock(&e->lock);
++    for (GList *l = e->pending.head; l; l = l->next) {
++        g_ptr_array_add(todo, l->data);
++    }
++    g_mutex_unlock(&e->lock);
++    if (!open_vt(e)) {
++        return false;
++    }
++    for (guint i = 0; i < todo->len; i++) {
++        if (submit(e, todo->pdata[i])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool has_failed(MacVideoEnc *e)
++{
++    bool r;
++
++    g_mutex_lock(&e->lock);
++    r = e->failed;
++    g_mutex_unlock(&e->lock);
++    return r;
++}
++
++static CVPixelBufferRef new_picture(MacVideoEnc *e, const uint8_t *data)
++{
++    CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
++                                              &kCFTypeDictionaryValueCallBacks);
++    CFDictionaryRef attrs = CFDictionaryCreate(NULL, (const void *[]){ kCVPixelBufferIOSurfacePropertiesKey },
++                                               (const void *[]){ none }, 1, &kCFTypeDictionaryKeyCallBacks,
++                                               &kCFTypeDictionaryValueCallBacks);
++    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(e->vt);
++    CVPixelBufferRef pic = NULL;
++
++    if (!pool || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pic) ||
++        CVPixelBufferGetPixelFormatType(pic) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
++        CVPixelBufferRelease(pic);
++        pic = NULL;
++        CVPixelBufferCreate(NULL, e->c.width, e->c.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &pic);
++    }
++    CFRelease(attrs);
++    CFRelease(none);
++    if (!pic || CVPixelBufferLockBaseAddress(pic, 0)) {
++        CVPixelBufferRelease(pic);
++        return NULL;
++    }
++    for (int i = 0; i < 2; i++) {
++        uint8_t *dst = CVPixelBufferGetBaseAddressOfPlane(pic, i);
++        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pic, i);
++
++        for (uint32_t y = 0; y < e->c.height >> i; y++, data += e->c.width) {
++            memcpy(dst + y * stride, data, e->c.width);
++        }
++    }
++    CVPixelBufferUnlockBaseAddress(pic, 0);
++    return pic;
++}
++
++bool mve_encode(MacVideoEnc *e, int32_t id, const uint8_t *data, size_t len, bool force_key)
++{
++    CVPixelBufferRef pic;
++    Pending *p;
++    OSStatus r;
++
++    if (has_failed(e) || len != (size_t)e->c.width * e->c.height * 3 / 2 || (!e->vt && !reopen(e))) {
++        return false;
++    }
++    pic = new_picture(e, data);
++    if (!pic) {
++        return false;
++    }
++    p = g_new0(Pending, 1);
++    *p = (Pending){ id, force_key, pic };
++    g_mutex_lock(&e->lock);
++    g_queue_push_tail(&e->pending, p);
++    g_mutex_unlock(&e->lock);
++    r = submit(e, p);
++    if (r == kVTInvalidSessionErr) {
++        return reopen(e);
++    }
++    if (r) {
++        g_printerr("mac-video: the encoder didn't take a picture: %d\n", (int)r);
++    }
++    return !r;
++}
++
++bool mve_flush(MacVideoEnc *e)
++{
++    for (int attempt = 0; attempt < 3; attempt++) {
++        bool done;
++
++        if (e->vt) {
++            VTCompressionSessionCompleteFrames(e->vt, kCMTimeInvalid);
++        }
++        g_mutex_lock(&e->lock);
++        done = g_queue_is_empty(&e->pending);
++        g_mutex_unlock(&e->lock);
++        if (done) {
++            return true;
++        }
++        if (has_failed(e) || !reopen(e)) {
++            return false;
++        }
++    }
++    return false;
++}
++
++void mve_set_rate(MacVideoEnc *e, uint32_t bitrate, uint32_t peak, bool cbr, uint32_t framerate)
++{
++    e->c.bitrate = MAX(bitrate, 1u);
++    e->c.peak = peak;
++    e->c.cbr = cbr;
++    if (framerate) {
++        e->c.framerate = MIN(framerate, 1000u);
++    }
++    if (e->vt) {
++        apply_rate(e);
++    }
++}
++
++bool mve_supported(void)
++{
++    static gsize once;
++    static bool ok;
++
++    if (g_once_init_enter(&once)) {
++        MacVideoEnc *e = mve_new(&(MveConfig){ 1280, 720, MVE_BASELINE, 1000000, 0, false, 30 }, NULL, NULL);
++
++        ok = e;
++        mve_free(e);
++        g_once_init_leave(&once, 1);
++    }
++    return ok;
++}
++
++MacVideoEnc *mve_new(const MveConfig *c, MveOutput output, void *opaque)
++{
++    MacVideoEnc *e;
++
++    if (c->width < 16 || c->height < 16 || c->width > MAX_DIM || c->height > MAX_DIM || c->width % 2 || c->height % 2 ||
++        c->profile >= MVE_NUM_PROFILES) {
++        return NULL;
++    }
++    e = g_new0(MacVideoEnc, 1);
++    e->c = *c;
++    e->c.framerate = 30;
++    e->output = output;
++    e->opaque = opaque;
++    e->out = g_byte_array_new();
++    g_mutex_init(&e->lock);
++    g_queue_init(&e->pending);
++    mve_set_rate(e, c->bitrate, c->peak, c->cbr, c->framerate);
++    if (!open_vt(e)) {
++        mve_free(e);
++        return NULL;
++    }
++    return e;
++}
++
++void mve_free(MacVideoEnc *e)
++{
++    if (!e) {
++        return;
++    }
++    close_vt(e);
++    g_queue_clear_full(&e->pending, free_pending);
++    g_byte_array_free(e->out, true);
++    g_mutex_clear(&e->lock);
++    g_free(e);
++}
+diff --git a/hw/char/mac-video-enc.h b/hw/char/mac-video-enc.h
+new file mode 100644
+index 0000000..57d08f3
+--- /dev/null
++++ b/hw/char/mac-video-enc.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef MAC_VIDEO_ENC_H
++#define MAC_VIDEO_ENC_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++
++typedef enum { MVE_BASELINE, MVE_MAIN, MVE_HIGH, MVE_NUM_PROFILES } MveProfile;
++
++typedef struct {
++    uint32_t width, height; /* even */
++    MveProfile profile;
++    uint32_t bitrate, peak; /* bits per second; peak: 0 if there is no limit */
++    bool cbr;
++    uint32_t framerate;
++} MveConfig;
++
++typedef struct MacVideoEnc MacVideoEnc;
++
++/*
++ * An encoded picture: H.264 in Annex B format, with the parameter sets in front of each key frame.
++ * Called once for each mve_encode(), in the same order, from any thread.
++ */
++typedef void (*MveOutput)(void *opaque, int32_t id, bool key, const uint8_t *data, size_t len);
++
++bool mve_supported(void);
++MacVideoEnc *mve_new(const MveConfig *c, MveOutput output, void *opaque);
++void mve_free(MacVideoEnc *e);
++/* Encode a picture in NV12 without padding. Returns false if encoding can't go on. */
++bool mve_encode(MacVideoEnc *e, int32_t id, const uint8_t *data, size_t len, bool force_key);
++void mve_set_rate(MacVideoEnc *e, uint32_t bitrate, uint32_t peak, bool cbr, uint32_t framerate);
++/* Wait until all pictures are out. */
++bool mve_flush(MacVideoEnc *e);
++
++#endif
+diff --git a/hw/char/mac-video-port.c b/hw/char/mac-video-port.c
+index 7378ef6..96aa05d 100644
+--- a/hw/char/mac-video-port.c
++++ b/hw/char/mac-video-port.c
+@@ -1,9 +1,9 @@
+ /*
+- * Virtio-serial port that decodes video with the Mac's VideoToolbox
++ * Virtio-serial port that decodes and encodes video with the Mac's VideoToolbox
+  *
+  *   -device virtio-serial-pci -device mac-video-port
+  *
+- * See mac-video-proto.h for what is said over it. Each session decodes on its own serial queue. The
++ * See mac-video-proto.h for what is said over it. Each session works on its own serial queue. The
+  * port itself is only touched from the main loop, as the virtio code needs the BQL.
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+@@ -19,6 +19,7 @@
+ #include "hw/virtio/virtio-serial.h"
+ #include "migration/vmstate.h"
+ #include "mac-video-dec.h"
++#include "mac-video-enc.h"
+ #include "mac-video-proto.h"
+ #include <CoreVideo/CoreVideo.h>
+ #include <dispatch/dispatch.h>
+@@ -41,7 +42,9 @@ typedef struct OutMsg {
+ typedef struct Session {
+     MacVideoPort *port;
+     uint32_t id;
+-    MacVideoDec *dec;
++    bool encoder;
++    MacVideoDec *dec; /* or */
++    MacVideoEnc *enc; /* opened on the queue, as that takes a while */
+     dispatch_queue_t queue;
+     bool failed;
+ } Session;
+@@ -120,6 +123,15 @@ static void picture_cb(void *opaque, int32_t id, CVPixelBufferRef pic)
+     send_msg(ss->port, m);
+ }
+ 
++static void encoded_cb(void *opaque, int32_t id, bool key, const uint8_t *data, size_t len)
++{
++    Session *ss = opaque;
++    OutMsg *m = new_msg(key ? MVP_ENCODED_KEY : MVP_ENCODED, ss->id, id, len);
++
++    memcpy(m->data + sizeof(struct mvp_header), data, len);
++    send_msg(ss->port, m);
++}
++
+ /* Main loop */
+ 
+ static bool too_much_queued(MacVideoPort *s)
+@@ -184,11 +196,44 @@ static void close_session(gpointer opaque)
+ 
+     /* Skip what is still queued. */
+     qatomic_set(&ss->failed, true);
+-    dispatch_sync(ss->queue, ^{ mvd_free(ss->dec); });
++    dispatch_sync(ss->queue, ^{
++        mvd_free(ss->dec);
++        mve_free(ss->enc);
++    });
+     dispatch_release(ss->queue);
+     g_free(ss);
+ }
+ 
++static MacVideoEnc *open_encoder(Session *ss, int32_t codec, const uint8_t *data, uint32_t len)
++{
++    struct mvp_encoder e;
++    MveConfig c;
++
++    if (codec != MVP_H264 || len != sizeof(e)) {
++        return NULL;
++    }
++    memcpy(&e, data, sizeof(e));
++    c.width = le32_to_cpu(e.width);
++    c.height = le32_to_cpu(e.height);
++    c.profile = le32_to_cpu(e.profile);
++    c.bitrate = le32_to_cpu(e.rate.bitrate);
++    c.peak = le32_to_cpu(e.rate.peak);
++    c.cbr = e.rate.cbr;
++    c.framerate = le32_to_cpu(e.rate.framerate);
++    if ((uint64_t)c.width * c.height * 3 / 2 > MVP_MAX_DATA) {
++        return NULL;
++    }
++    return mve_new(&c, encoded_cb, ss);
++}
++
++/* On the session's queue */
++static void session_failed(Session *ss)
++{
++    if (!qatomic_xchg(&ss->failed, true)) {
++        send_msg(ss->port, new_msg(MVP_ERROR, ss->id, 0, 0));
++    }
++}
++
+ static void handle_message(MacVideoPort *s, uint8_t *data)
+ {
+     struct mvp_header *h = &s->hdr;
+@@ -196,37 +241,92 @@ static void handle_message(MacVideoPort *s, uint8_t *data)
+     int32_t arg = h->arg;
+     uint32_t len = h->len;
+ 
+-    if (h->type == MVP_OPEN) {
+-        MacVideoDec *dec;
+-
++    if (h->type == MVP_OPEN || h->type == MVP_OPEN_ENCODER) {
+         if (ss || g_hash_table_size(s->sessions) >= MVP_MAX_SESSIONS || arg < 0 || arg >= MVP_NUM_CODECS) {
+             send_msg(s, new_msg(MVP_ERROR, h->session, 0, 0));
+             goto out;
+         }
+         ss = g_new0(Session, 1);
+-        dec = mvd_new(arg, picture_cb, ss);
+-        if (!dec) {
++        ss->port = s;
++        ss->id = h->session;
++        ss->encoder = h->type == MVP_OPEN_ENCODER;
++        if (!ss->encoder) {
++            ss->dec = mvd_new(arg, picture_cb, ss);
++        }
++        if (!ss->encoder && !ss->dec) {
+             g_free(ss);
+             send_msg(s, new_msg(MVP_ERROR, h->session, 0, 0));
+             goto out;
+         }
+-        ss->port = s;
+-        ss->id = h->session;
+-        ss->dec = dec;
+         ss->queue = dispatch_queue_create("mac-video", dispatch_queue_attr_make_with_qos_class(
+             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+         g_hash_table_insert(s->sessions, GUINT_TO_POINTER(h->session), ss);
++        if (ss->encoder) {
++            dispatch_async(ss->queue, ^{
++                if (!qatomic_read(&ss->failed)) { /* not closed already */
++                    ss->enc = open_encoder(ss, arg, data, len);
++                    if (!ss->enc) {
++                        session_failed(ss);
++                    }
++                }
++                g_free(data);
++            });
++            return;
++        }
+         goto out;
+     }
+     if (!ss) {
+         goto out;
+     }
++    if (ss->encoder) {
++        switch (h->type) {
++        case MVP_ENCODE:
++        case MVP_ENCODE_KEY: {
++            bool key = h->type == MVP_ENCODE_KEY;
++
++            dispatch_async(ss->queue, ^{
++                if (!qatomic_read(&ss->failed) && !mve_encode(ss->enc, arg, data, len, key)) {
++                    session_failed(ss);
++                }
++                send_msg(s, new_msg(MVP_DECODED, ss->id, arg, 0));
++                g_free(data);
++            });
++            return;
++        }
++        case MVP_SET_RATE:
++            if (len != sizeof(struct mvp_rate)) {
++                break;
++            }
++            dispatch_async(ss->queue, ^{
++                struct mvp_rate r;
++
++                memcpy(&r, data, sizeof(r));
++                if (!qatomic_read(&ss->failed)) {
++                    mve_set_rate(ss->enc, le32_to_cpu(r.bitrate), le32_to_cpu(r.peak), r.cbr,
++                                 le32_to_cpu(r.framerate));
++                }
++                g_free(data);
++            });
++            return;
++        case MVP_FLUSH:
++            dispatch_async(ss->queue, ^{
++                if (!qatomic_read(&ss->failed) && !mve_flush(ss->enc)) {
++                    session_failed(ss);
++                }
++                send_msg(s, new_msg(MVP_FLUSHED, ss->id, 0, 0));
++            });
++            break;
++        case MVP_CLOSE:
++            g_hash_table_remove(s->sessions, GUINT_TO_POINTER(h->session));
++            break;
++        }
++        goto out;
++    }
+     switch (h->type) {
+     case MVP_DECODE:
+         dispatch_async(ss->queue, ^{
+             if (!qatomic_read(&ss->failed) && !mvd_decode(ss->dec, arg, data, len)) {
+-                qatomic_set(&ss->failed, true);
+-                send_msg(s, new_msg(MVP_ERROR, ss->id, 0, 0));
++                session_failed(ss);
+             }
+             send_msg(s, new_msg(MVP_DECODED, ss->id, arg, 0));
+             g_free(data);
+@@ -321,6 +421,7 @@ static void set_guest_connected(VirtIOSerialPort *port, int connected)
+         for (int i = 0; i < MVD_NUM_CODECS; i++) {
+             caps |= mvd_supported(i) << i;
+         }
++        send_msg(s, new_msg(MVP_ENCODER_CAPS, 0, mve_supported() << MVP_H264, 0));
+         send_msg(s, new_msg(MVP_CAPS, 0, caps, 0));
+     }
+ }
+@@ -371,7 +472,7 @@ static void mac_video_port_class_init(ObjectClass *klass, const void *data)
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     VirtIOSerialPortClass *k = VIRTIO_SERIAL_PORT_CLASS(klass);
+ 
+-    dc->desc = "Decodes video with the Mac's VideoToolbox";
++    dc->desc = "Decodes and encodes video with the Mac's VideoToolbox";
+     dc->vmsd = &vmstate_mac_video_port;
+     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+     k->realize = mac_video_port_realize;
+diff --git a/hw/char/mac-video-proto.h b/hw/char/mac-video-proto.h
+index d2e0c1b..fb3c845 100644
+--- a/hw/char/mac-video-proto.h
++++ b/hw/char/mac-video-proto.h
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ /*
+  * What goes over the "org.qemu.mac-video" virtio-serial port. Everything is little-endian. A message
+- * is a header followed by @len bytes. The guest picks the session numbers.
++ * is a header followed by @len bytes. The guest picks the session numbers. A session decodes or encodes.
+  */
+ #ifndef MAC_VIDEO_PROTO_H
+ #define MAC_VIDEO_PROTO_H
+@@ -19,13 +19,20 @@ enum {
+     MVP_FLUSH,    /* output everything, then answer MVP_FLUSHED */
+     MVP_RESET,    /* drop everything, then answer MVP_RESET_DONE */
+     MVP_CLOSE,
++    MVP_OPEN_ENCODER, /* arg: codec, data: struct mvp_encoder */
++    MVP_ENCODE,       /* arg: id, data: NV12 without padding */
++    MVP_ENCODE_KEY,   /* the same, to be made a key frame */
++    MVP_SET_RATE,     /* data: struct mvp_rate; from the next picture on */
+     /* host to guest */
+     MVP_CAPS = 16,  /* arg: bit mask of codecs, session: 0; sent when the port is opened */
+     MVP_PICTURE,    /* arg: id, data: struct mvp_picture, then NV12 without padding */
+-    MVP_DECODED,    /* arg: id; that access unit has been dealt with */
++    MVP_DECODED,    /* arg: id; that access unit, or picture to encode, has been dealt with */
+     MVP_FLUSHED,
+     MVP_RESET_DONE,
+     MVP_ERROR,      /* the session is unusable */
++    MVP_ENCODER_CAPS, /* like MVP_CAPS, and sent before it */
++    MVP_ENCODED,      /* arg: id, data: the encoded picture; one for each, in the same order */
++    MVP_ENCODED_KEY,  /* the same, for a key frame */
+ };
+ 
+ enum { MVP_H264, MVP_VP9, MVP_HEVC, MVP_NUM_CODECS };
+@@ -40,4 +47,15 @@ struct mvp_picture {
+     uint32_t width, height;
+ };
+ 
++struct mvp_rate {
++    uint32_t bitrate, peak; /* bits per second; peak: 0 if there is no limit */
++    uint32_t cbr, framerate;
++};
++
++struct mvp_encoder {
++    uint32_t width, height;
++    uint32_t profile; /* H.264: 0 baseline, 1 main, 2 high */
++    struct mvp_rate rate;
++};
++
+ #endif
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index 47f9e4f..377fd87 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -47,5 +47,5 @@ if host_os == 'darwin'
+   videotoolbox = dependency('appleframeworks',
+                             modules: ['VideoToolbox', 'CoreMedia', 'CoreVideo', 'CoreFoundation'])
+   system_ss.add(when: 'CONFIG_VIRTIO_SERIAL',
+-                if_true: [files('mac-video-port.c', 'mac-video-dec.c'), videotoolbox])
++                if_true: [files('mac-video-port.c', 'mac-video-dec.c', 'mac-video-enc.c'), videotoolbox])
+ endif
+-- 
+2.56.1
+

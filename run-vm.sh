@@ -1,4 +1,5 @@
 #!/bin/bash
+# OBSOLETE: for the old cherry/R129 images with kernel 5.15, which are no longer supported. Use start-rauru.sh.
 # Simple launcher (no GPU acceleration): boot a ChromiumOS/ChromeOS arm64 disk image under QEMU/HVF on Apple Silicon.
 # Based on ChromiumOS chromite/lib/vm.py arm64 args, adapted to HVF + virtio-gpu.
 set -euo pipefail

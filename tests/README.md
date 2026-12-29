@@ -10,13 +10,17 @@
 | `input/swipe-test.swift` | Mac, with a hand | Whether macOS really ignores three-finger swipes with those options. Asks for six swipes; `--see` checks the test itself |
 | `input/fingers.py` | Mac, with a running VM | Moves made-up fingers on the VM's touchpad |
 | `../tpm/test-cros-tpm.py` | Mac | The TPM helper; `make -C tpm test` |
-| `lavapipe/dmabuf-height.c` | Linux arm64; the host-copy part needs a virtio-gpu guest | Lavapipe accepts unpadded dma-bufs, and its pictures reach the host |
 | `kernel/udmabuf-unmap.c` | The guest | A dma-buf stays valid after its memfd is closed. On an unfixed kernel this triggers a kernel BUG report, so use a throwaway VM |
 | `venus/vkprobe.c`, `fence-fd.c`, `yuv-import.c`, `thread-exit.c` | The guest | The Venus driver: drawing, fences, video frames, unloading. `vkprobe` needs `vert.h` and `frag.h` as below |
 | `venus/kvm-blob.c` | The guest | A KVM guest can use GPU memory; fails on an unpatched 6.6 kernel |
 | `video/mac-dec-test.sh` | Mac | The Mac's decoder gives the same pictures as ffmpeg's |
+| `video/mac-enc-test.sh` | Mac | The Mac's encoder: every picture comes out, in order, close to the original, at the asked rate. Needs the QEMU source |
+| `video/arc-enc-test.sh`, `arc-enc-init.c` | The guest | Encoding from a small VM with Android's kernel, through crosvm |
+| `android/gpu-enc.c`, `gpu-enc-check.py` | Android, then the Mac | Encodes pictures drawn by the GPU, shows how fast, and checks each picture |
+| `android/buffer-read.c` | Android | How fast the processor reads graphics buffers, the first time and after that |
+| `android/pte-test.sh`, `pte-init.c` | The guest | How long Android's kernel takes to map or copy a page |
 | `video/exo-yv12.c` | The guest, with a desktop | Chrome shows YV12 and NV12 buffers as Android makes them; look for color bars |
-| `../guest/mac-video/vda-test.c`, `yv12-test.c` | The guest | The video library, also inside crosvm's sandbox rules; buffers for video frames |
+| `../guest/mac-video/vda-test.c`, `vea-test.c`, `yv12-test.c` | The guest | The video library's decoder and encoder, also inside crosvm's sandbox rules; buffers for video frames |
 | `nested-memory/` | The guest | Speed of a nested VM with small and large pages. The scripts expect their files in `/tmp` and `/usr/local/nb` |
 | `audio/kmsg-stall.sh`, `kmsg-stall.c` | The guest | How long Android's kernel messages hold up its processors |
 | `audio/stalls.c` | The guest | Whether the VM's processors or the sound buffer run late |
@@ -36,12 +40,11 @@ cc -Wall -Wextra -I /path/to/qemu/ui -framework AppKit -o capture tests/input/te
 swiftc -o swipe-test tests/input/swipe-test.swift && ./swipe-test
 ```
 
-For the Lavapipe test:
+For `venus/vkprobe.c`:
 
 ```bash
-cd tests/lavapipe
-glslangValidator -V --vn vert -o vert.h tri.vert
-glslangValidator -V --vn frag -o frag.h tri.frag
-gcc -O1 -o dmabuf-height dmabuf-height.c -lvulkan
-VK_DRIVER_FILES=/path/to/lavapipe_icd.json ./dmabuf-height
+glslangValidator -V --vn vert -o vert.h tests/lavapipe/tri.vert
+glslangValidator -V --vn frag -o frag.h tests/lavapipe/tri.frag
 ```
+
+`lavapipe/dmabuf-height.c` belongs to the old setup, which is no longer supported.

@@ -1,4 +1,5 @@
 #!/bin/bash
+# OBSOLETE: for the old cherry/R129 images with kernel 5.15, which are no longer supported. Use start-rauru.sh.
 # GPU-accelerated launcher: QEMU 11.1.3 (nested-virt HVF + ported UTM cocoa EGL/Metal display)
 # + virglrenderer 1.3 (virgl+venus) + ANGLE(Metal) + MoltenVK.
 # Build prefix lives in /private/tmp/gpu-build/prefix (see docs/building.md); override with GPU_PREFIX. Display is a native Cocoa window (gl=es via ANGLE).

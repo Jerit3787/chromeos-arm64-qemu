@@ -1,5 +1,7 @@
 # Problems, causes and fixes
 
+The first problems were found with the old kernel 5.15, but their fixes are still needed.
+
 ## Android took more than 8 minutes to boot
 
 **Cause:** while Android booted, about 80% of the virtual CPUs' time went on waiting for one lock in Apple's
@@ -17,14 +19,6 @@ every page goes through that path.
 
 Fewer CPUs don't solve it: with 4 KiB pages, 1 CPU still took 13.7 s and 8.4 s. Android then booted in 26 and 27 seconds.
 
-## "Bad page cache ... still mapped when deleted"
-
-**Cause:** in 5.15, `udmabuf` lets a dma-buf stay mapped after the memfd behind it is gone.
-
-**Fix:** the dma-buf holds the memfd until it is freed. One run of `tests/kernel/udmabuf-unmap.c` triggered the
-report before; 65 runs did not after. Upstream's newer approach (PFNMAP mappings) was avoided because KVM on arm64 in 5.15
-works out block mappings from `vm_pgoff` for those, which could map the wrong memory.
-
 ## Android had no network
 
 **Cause:** our own SSH startup job ran `dhcpcd` on `eth0`. ChromeOS's network manager then never finished
@@ -32,35 +26,13 @@ configuring it, so Android was told there was no network, although the browser w
 
 **Fix:** leave DHCP to ChromeOS (`guest/init/zz-sshd.conf`).
 
-## Android windows did not appear
-
-**Cause:** Lavapipe rounds an image's height up to a multiple of 4 rows and reports that size. Android's allocator does
-not add those rows, so the guest's Venus driver refused the buffer:
-
-```
-MESA-VIRTIO: alloc_size(9330688) mem_req->size(9338880)
-VulkanSurface: SkSurface::MakeFromAHardwareBuffer failed
-```
-
-**Fix:** linear dma-buf images report their real size. The rasterizer does write whole 4x4 blocks, so each dma-buf mapping
-gets a 1 MiB private area after it to absorb those writes.
-
-## Android windows were black
-
-**Cause:** the pixels were correct in guest memory, but the Mac's GPU samples its own copy of a virtio-gpu buffer. That copy
-only changes on a `VIRTGPU_TRANSFER_TO_HOST`. Lavapipe draws with the CPU and never asked for one. Sending the
-transfers by hand once made the Play Store page appear.
-
-**Fix:** after each submit, Lavapipe uploads the virtio-gpu images it wrote, before it signals completion. The whole image is
-sent every time. Writes through storage images are not tracked, and only tightly packed, single-plane 2D images are handled.
-
 ## The guest did not see blob memory
 
 **Cause 1:** HVF does not notice when host pages are replaced with `mmap(MAP_FIXED)`, so the guest kept seeing the old
 memory. **Fix:** use real `hv_vm_map()` mappings through QEMU subregions.
 
 **Cause 2:** ChromeOS places blobs at 4 KiB offsets, but HVF maps 16 KiB by default. **Fix:**
-`-accel hvf,ipa-granule-size=0x1000`, ported from UTM. `run-vm-gpu.sh` adds it.
+`-accel hvf,ipa-granule-size=0x1000`, ported from UTM. `start-rauru.sh` adds it.
 
 ## Chrome had no WebGL and a broken desktop
 
@@ -71,20 +43,13 @@ memory. **Fix:** use real `hv_vm_map()` mappings through QEMU subregions.
 
 ## Programs crashed on the M4
 
-Pointer authentication broke R158 binaries under HVF on the M4. The launchers turn it off with `-cpu host,pauth=off`.
+Pointer authentication broke R158 binaries under HVF on the M4. `start-rauru.sh` turns it off with `-cpu host,pauth=off`.
 
 
 ## No mouse pointer
 
 ChromeOS takes QEMU's `usb-tablet` for a touchscreen and hides the pointer. The scripts use `usb-mouse`, which is why the
 window captures the mouse.
-
-## The clock was a day behind
-
-Kernel 5.15 finds no hardware clock. The launcher now passes the Mac's time on the kernel command line, and
-`guest/init/zz-fixclock.conf` applies it. Kernel 6.6 has a driver for QEMU's clock and doesn't need this.
-
-# The newer setup: kernel 6.6 and the Mac's GPU
 
 ## Android stopped 25 seconds after each start
 
@@ -116,6 +81,29 @@ are left for new ones. Random access to small pages is thousands of times slower
 | Fixed size | 28.3 s |
 | Fixed size, reserved at the start | 4.5 s |
 
+## Android was slow at mapping memory
+
+**Cause:** Android's kernel maps files 16 pages at a time. For every page it asks the processor whether it marks used pages by itself, by reading
+`ID_AA64MMFR1_EL1`. KVM has to answer that, which takes about 0.1 ms in a VM in a VM. While taking two screenshots, 15,839 of 16,252 traps in ChromeOS's `kvm_exit` trace came
+from this one instruction.
+
+**Fix:** `guest/android-kernel/patch.py` replaces the two reads with the answer that Android gets here anyway: no. The kernel then does the marking.
+
+| Old and new kernel in turn, on a Mac short of memory | Before | After |
+|---|---|---|
+| Mapping one page (`tests/android/pte-test.sh`) | 98–123 µs | 0.15–0.9 µs |
+| Opening Android's settings from cold | 9.3–13.3 s | 2.4–8.5 s |
+| Restarting Android, until its screen appears | 61–64 s | 34–41 s |
+
+Scrolling did not get clearly better.
+
+**Not fixed:** the first time Android's processor reads a graphics buffer, ChromeOS's KVM maps it one 4 KiB page at a time: 2025 faults for a 1080p picture, 70 to 90 ms on a quiet
+Mac. An encoder uses about 19 buffers in turn, so a recording is slow until all of them have been used. Letting KVM map the neighbouring pages too should
+help; nobody has tried.
+
+`screenrecord` can't show any of this. Each app window goes to ChromeOS by itself, so Android's own screen picture is empty and never changes. Use
+`tests/android/gpu-enc.c`.
+
 ## Videos in Android
 
 There is no video hardware in the VM. ChromeOS's crosvm calls a library, `libvda.so`, for it. Ours sends the stream to a service, which passes it through
@@ -128,6 +116,13 @@ a virtio-serial port to QEMU, and that uses VideoToolbox. Problems on the way:
   one ignores that wish.
 - **Apps with their own decoder stayed blank.** They use YV12, which minigbm refused on virtio-gpu. The first repair handed out the buffers but
   Chrome could not show them, and the whole screen went black. So test with Chrome (`tests/video/exo-yv12.c`), not only by making buffers.
+
+Encoding goes the same way, in the other direction. Problems there:
+
+- **The bit rate stayed far too low.** crosvm opens the encoder with a tiny rate and limit, and later only raises the rate. VideoToolbox can't take a limit back, so the encoder now
+  replaces it with a very high one.
+- **The Mac can take the encoder away**, for example when it sleeps. QEMU then opens another one and encodes the unfinished pictures again.
+- Only H.264 is offered. Android's log says it could not create the VP8 and VP9 encoders; that is normal.
 
 ## Gaps in Android's sound
 
@@ -181,5 +176,7 @@ needs a permission that gives the app control of the whole Mac on macOS 27.3. Tu
 
 ## Debugging Android
 
-There is no `adb`. As root in ChromeOS, `android-sh -c 'logcat -d -v time'` and `getprop` work; `am`, `pm`, `dumpsys` and
-`setprop` are denied.
+As root in ChromeOS, `android-sh -c 'logcat -d -v time'` and `getprop` work; `am`, `pm`, `dumpsys` and `setprop` are denied.
+
+For those, use `adb`. Turn on ADB debugging in Android's developer options (Android settings > System), run `adb devices` in ChromeOS and allow the connection in
+Android. Whoever has that key controls Android, so turn it off again afterwards.

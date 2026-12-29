@@ -52,6 +52,17 @@ class T(unittest.TestCase):
     def test_an_edit_that_no_longer_fits(self):
         before = self.i.read_bytes(); self.more(edits=[{'file': '/etc/keep', 'find': 'something else', 'put': 'x'}]); r = self.run_()
         self.assertEqual(r.returncode, 3); self.assertIn('/etc/keep', r.stderr); self.assertEqual(self.i.read_bytes(), before)
+    def patcher(self, old, new):
+        (self.p / 'fix').mkdir(exist_ok=True); (self.p / 'fix/patch.py').write_text(f"def patch(data):\n    if {new!r} in data: return data\n    if {old!r} not in data: raise ValueError('not the one this was written for')\n    return data.replace({old!r}, {new!r})\n")
+        self.more(patches=[{'file': '/etc/keep', 'with': 'fix/patch.py'}])
+    def test_patches_a_file_that_is_in_the_image(self):
+        self.patcher(b'ee', b'oo'); label = self.read('/etc/keep')[1:]; r = self.run_(); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read('/etc/keep'), (b'koop', *label)); self.assertEqual(self.run_('--check').returncode, 0)
+        self.more(version='2'); r = self.run_(); self.assertIn('(0 files)', r.stdout + r.stderr)
+        self.patcher(b'oo', b'aa'); self.assertEqual(self.run_('--check').returncode, 1, 'a new patch was not noticed')
+    def test_a_patch_that_does_not_fit(self):
+        before = self.i.read_bytes(); self.patcher(b'xx', b'yy'); r = self.run_()
+        self.assertEqual(r.returncode, 3); self.assertIn('/etc/keep', r.stderr); self.assertIn('not the one', r.stderr); self.assertEqual(self.i.read_bytes(), before)
     def test_a_file_replaces_a_link(self):
         self.more(links=[{'to': '/usr/share/My Dir/a', 'target': 'b'}], files=[], wrap=[]); self.run_(); self.pack('2'); r = self.run_(); self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(self.read('/usr/share/My Dir/a')[0], b'new file')
     def test_failure_puts_the_image_back(self):

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start ChromeOS (rauru, kernel 6.6) in QEMU 11.2.0 with the Mac's GPU, sound, battery, video decoder and a TPM.
+# Start ChromeOS (rauru, kernel 6.6) in QEMU 11.2.0 with the Mac's GPU, sound, battery, video decoder and encoder, and a TPM.
 # Everything it needs is in this folder (work/rauru-vm), except Homebrew's libraries and swtpm.
 # Its layout is in docs/building.md.
 #   ./start-rauru.sh                       images/chromeos.bin

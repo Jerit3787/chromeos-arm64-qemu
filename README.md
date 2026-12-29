@@ -7,17 +7,8 @@ This is an experiment, not a product. It is not affiliated with Google, and **no
 
 ## What works
 
-Tested on one machine: Apple M4, 16 GB RAM, macOS 27, ChromeOS R158. There are two setups:
-
-| | Newer | Older |
-|---|---|---|
-| ChromeOS build | `rauru` (MT8196) | `cherry` (MT8195) |
-| Guest kernel | 6.6 | 5.15 |
-| QEMU | 11.2.0 | 11.1.3 |
-| Android draws with | the Mac's GPU (Venus → MoltenVK) | the CPU (Lavapipe) |
-| Start script | `start-rauru.sh` | `run-vm-gpu.sh` |
-
-The rest of this page is about the newer one.
+Tested on one machine: Apple M4, 16 GB RAM, macOS 27, with ChromeOS R158 for the board `rauru` (MT8196), kernel 6.6 and QEMU 11.2.0. Android draws on
+the Mac's GPU.
 
 | | |
 |---|---|
@@ -26,6 +17,7 @@ The rest of this page is about the newer one.
 | Android | Ready 20 s after its VM starts (one measurement) |
 | Play Store and apps | The Play Store opens and signs in; TikTok plays videos |
 | Video decoding on the Mac | H.264, HEVC and VP9, through VideoToolbox; no AV1 or VP8 |
+| Video encoding on the Mac | H.264, through VideoToolbox. Tested in Android with a test program, not with an app yet |
 | Sound | Works |
 | Battery | ChromeOS shows the Mac's battery |
 | Trackpad | Scrolling and swipes with two to five fingers reach ChromeOS; the Mac leaves them alone meanwhile |
@@ -40,7 +32,8 @@ Known limits:
 
 - `virgl_render_server` crashed twice on the Mac with Android drawing on its GPU. The cause isn't known. A patch for MoltenVK
   that should avoid it is included, but has not been tried with Android.
-- No hardware video encoding: ChromeOS's encoder for Android doesn't start.
+- Recordings in Android start slowly: about 2 pictures per second for the first 60, then 45 or more. See
+  [how it works](docs/how-it-works.md#android-was-slow-at-mapping-memory).
 - A sound gap now and then is still possible; the fix has only been in use briefly.
 - Idle suspend has to be off: the VM froze when ChromeOS went to sleep by itself.
 - The app's whole way from the download to Android hasn't been done in one go. Its parts have been tested, the download with a small file.
@@ -60,7 +53,7 @@ QEMU virtio-gpu → virglrenderer ─────────→ ANGLE → Metal
                                                     ▼
                                                Cocoa window
 
-Android video → crosvm → libvda.so → mac-videod → virtio-serial → QEMU → VideoToolbox
+Android video ↔ crosvm ↔ libvda.so ↔ mac-videod ↔ virtio-serial ↔ QEMU ↔ VideoToolbox
 ```
 
 Android runs in its own VM inside ChromeOS, which is why nested virtualization matters.
@@ -74,13 +67,13 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 | Guest kernel 6.6: config and four patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; two KVM bugs that stopped Android; battery charge |
 | Venus driver for hosts with MoltenVK | [patch](patches/mesa-25.2.8-venus-moltenvk.patch) | Shared pictures and fences, which macOS can't export |
 | minigbm: video buffers | [guest/minigbm](guest/minigbm) | Android's video frames got no buffer |
-| Video decoder for Android | [guest/mac-video](guest/mac-video) | There is no video hardware in the VM |
+| Video decoder and encoder for Android | [guest/mac-video](guest/mac-video) | There is no video hardware in the VM |
+| Android's kernel: two instructions | [guest/android-kernel](guest/android-kernel) | Each page it mapped cost a trap of 0.1 ms |
 | Android's memory and console | [guest/android-memory](guest/android-memory) | Small pages and a slow text console held Android up |
 | TPM with PinWeaver | [tpm](tpm) | ChromeOS offers no PIN without it |
 | App, setup and driver updates | [app](app), [tools](tools), [guest/pack.json](guest/pack.json) | Nobody should have to prepare an image by hand |
 
-[docs/how-it-works.md](docs/how-it-works.md) explains the problems, the evidence and the fixes. For the older setup see also the
-[11.1.3 branch](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.1.3) and the 5.15 and Lavapipe patches.
+[docs/how-it-works.md](docs/how-it-works.md) explains the problems, the evidence and the fixes.
 
 ## Use it
 
@@ -113,8 +106,13 @@ like pulling the plug.
 | `COCOA_EXTRA` | `,auto-release=on,trackpad=on` | Empty: click to capture the mouse, and no touchpad gestures |
 | `DISK_EXTRA` | `,removable=on` | Empty: ChromeOS may update itself, which breaks this setup |
 
-The older setup starts with `KERNEL=work/vmlinuz-r158-thp2.A ./run-vm-gpu.sh images/chromeos.bin chromeos`; its settings are at the
-top of the script.
+## No longer supported: `cherry` with kernel 5.15
+
+The first version of this project used ChromeOS for the board `cherry`, kernel 5.15 and QEMU 11.1.3, and Android drew with the CPU (Lavapipe). **It's obsolete.
+Don't use it for anything new:** it gets no fixes, has a known KVM bug that can give Android the wrong memory, and its accounts can't be moved to the current setup.
+
+These files belong to it and are only kept for reference: `run-vm-gpu.sh`, `run-vm.sh`, `image/`, `kernel/config-5.15.213-thp`, `guest/chrome_dev.conf`, `tests/lavapipe/dmabuf-height.c`, and the
+patches listed as obsolete in [patches/README.md](patches/README.md). The instructions for it are in [the last version that had them](https://github.com/Jerit3787/chromeos-arm64-qemu/tree/ba69750).
 
 ## Tests
 

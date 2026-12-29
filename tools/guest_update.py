@@ -9,6 +9,7 @@ PACK is a folder with pack.json:
   {"version": "...", "files": [{"from": "x", "to": "/usr/x", "mode": "755", "label": "cros_system_file"}, ...],
    "trees": [{"from": "folder", "to": "/lib/x", "label": "...", "labels": {".ko": "..."}}], "links": [{"to": "/usr/lib64/a.so", "target": "a.so.1"}],
    "edits": [{"file": "/etc/x", "find": "old", "put": "new"} or {"file": "/etc/x", "append": "text"}],
+   "patches": [{"file": "/opt/x", "with": "x/patch.py"}],   its patch(data) returns the new contents, or raises ValueError
    "wrap": [{"from": "x", "to": "/sbin/x"}]}          the original is kept as /sbin/x.real
 Only the system partition (ROOT-A) is changed; accounts and files are elsewhere. A copy-on-write copy of the image
 (IMAGE.before-update) is made first, and comes back if anything goes wrong. Needs e2fsprogs."""
@@ -104,15 +105,15 @@ def inside(folder): return sorted(p for p in folder.rglob('*') if p.is_file())
 
 def pack_files(pack, conf):
     """Every file of the pack that ends up in the image, for the checksum."""
-    return [pack / f['from'] for k in ('files', 'wrap') for f in conf.get(k, [])] + [p for t in conf.get('trees', []) for p in inside(pack / t['from'])]
+    return [pack / f['from'] for k in ('files', 'wrap') for f in conf.get(k, [])] + [pack / f['with'] for f in conf.get('patches', [])] + [p for t in conf.get('trees', []) for p in inside(pack / t['from'])]
 
 def plan(root, pack, conf):
     """[(path, kind, contents, mode, label)] of everything that is missing or different."""
     want = [(f['to'], 'regular', (pack / f['from']).read_bytes(), f['mode'][-4:].zfill(4), label(f['label'])) for f in conf.get('files', [])]
     want += [(t['to'] + '/' + p.relative_to(pack / t['from']).as_posix(), 'regular', p.read_bytes(), '0644', label(t.get('labels', {}).get(p.suffix, t['label']))) for t in conf.get('trees', []) for p in inside(pack / t['from'])]
     want += [(l['to'], 'symlink', l['target'].encode(), '0777', label(l.get('label', 'cros_system_file'))) for l in conf.get('links', [])]
-    edits, wraps = conf.get('edits', []), conf.get('wrap', [])
-    have = root.read_many([w[0] for w in want] + [e['file'] for e in edits] + [w['to'] + x for w in wraps for x in ('', '.real')])
+    edits, wraps, patches = conf.get('edits', []), conf.get('wrap', []), conf.get('patches', [])
+    have = root.read_many([w[0] for w in want] + [e['file'] for e in edits + patches] + [w['to'] + x for w in wraps for x in ('', '.real')])
     for e in edits:
         now = have.get(e['file'])
         if not now: raise Failure(f"{e['file']} is missing")
@@ -122,6 +123,12 @@ def plan(root, pack, conf):
         elif not e['put'] or e['put'].encode() in text: new = text
         else: raise Failure(f"{e['file']} has changed: \"{e['find']}\" isn't in it")
         want = [w for w in want if w[0] != e['file']] + [(e['file'], 'regular', new, *now[2:])]
+    for p in patches:
+        now = have.get(p['file'])
+        if not now: raise Failure(f"{p['file']} is missing")
+        code = {}; exec(compile((pack / p['with']).read_text(), p['with'], 'exec'), code)
+        try: want.append((p['file'], 'regular', code['patch'](now[1]), *now[2:]))
+        except ValueError as e: raise Failure(f"{p['file']}: {e}")
     for w in wraps:
         data, now, real = (pack / w['from']).read_bytes(), have.get(w['to']), have.get(w['to'] + '.real')
         if not now: raise Failure(f"{w['to']} is missing")
