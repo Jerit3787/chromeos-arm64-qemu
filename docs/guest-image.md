@@ -30,12 +30,13 @@ anything goes wrong. `tools/guest_update.py IMAGE PACK --list` shows what would 
 | `guest/ucm/*` | `/usr/share/alsa/ucm/` | Sound; the default timing left gaps |
 | `guest/android-kernel/patch.py` | changes `/opt/google/vms/android/vmlinux` | Android maps memory faster |
 | `guest/android-memory/arcvm_dev.conf` | `/usr/local/vms/etc/arcvm_dev.conf` | 3.5 GB for Android, no balloon, no text console |
-| `guest/android-memory/vm-reserve-memory`, `zz-reserve-memory.conf` | `/usr/sbin/`, `/etc/init/` | Reserves that memory in large pages and locks it |
+| `guest/android-memory/baguette_dev.conf` | `/usr/local/vms/etc/baguette_dev.conf` | 2 GB for the Linux environment, no balloon |
+| `guest/android-memory/vm-reserve-memory`, `zz-reserve-memory.conf` | `/usr/sbin/`, `/etc/init/` | Reserves the memory of both in large pages and locks it |
 | `guest/android-memory/zz-compaction.conf` | `/etc/init/` | Stops the kernel from moving Android's memory around |
 | `guest/wrappers/virgl_render_server` | `/usr/libexec/` | Starts the render server without one of its sandbox rules. Made for Lavapipe; not tried without it since |
 | `guest/wrappers/arc-prepare-host-generated-dir` | `/usr/sbin/` | Multiplies Android's watchdog timeouts by 60, from when its first start took 44 minutes; may no longer be needed |
 | `guest/reset/clobber-state` | `/sbin/clobber-state` | Clears the TPM when ChromeOS is reset |
-| `guest/reset/zz-vm-defaults.conf` | `/etc/init/` | Puts Android's memory settings back after a reset |
+| `guest/reset/zz-vm-defaults.conf` | `/etc/init/` | Puts these memory settings back after a reset |
 | `guest/init/zz-sshd.conf` | `/etc/init/` | SSH, for a proper shutdown and debugging |
 
 Rename the original of each wrapped program to `<name>.real` first.

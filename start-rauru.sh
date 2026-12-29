@@ -36,7 +36,7 @@ INPUT=(); if grep -aq virtio-touchpad-pci "$QEMU"; then COCOA_EXTRA="${COCOA_EXT
 # "removable" keeps ChromeOS from updating itself, which would replace the drivers; add-ons still install.
 "$QEMU" -L "$V/share/qemu" -name "$NAME" \
   -M "virt,virtualization=on,x-chromeos-hwid=QEMU TEST 8335" -accel hvf,ipa-granule-size=0x1000 -cpu host,pauth=off \
-  -smp "${VM_SMP:-8}" -m "${VM_MEM:-7G}" -kernel "$KERNEL" -append "$APPEND" \
+  -smp "${VM_SMP:-8}" -m "${VM_MEM:-8G}" -kernel "$KERNEL" -append "$APPEND" \
   -vga none -device virtio-gpu-gl-pci,venus=on,blob=on,hostmem=2G,xres=2560,yres=1600 -display "cocoa,gl=es${COCOA_EXTRA:-}" \
   -device qemu-xhci -device usb-kbd -device usb-mouse ${INPUT[@]+"${INPUT[@]}"} \
   -device virtio-scsi-pci,id=scsi -device "scsi-hd,drive=hd,rotation_rate=1${DISK_EXTRA-,removable=on}" -drive "if=none,id=hd,file=$IMAGE,format=raw,cache=writeback" \

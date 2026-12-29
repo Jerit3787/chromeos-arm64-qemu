@@ -95,6 +95,31 @@ Reserving wasn't enough. After a fresh setup the Play Store still hadn't opened 
 
 Right after a sign-in, Android now starts within 15 s and the Play Store opens in 4.6 s (one run). `tests/android-memory/all-large.sh` checks a running Android.
 
+## Large Linux programs started slowly
+
+An OpenGL program in ChromeOS's Linux environment took more than 6 s to load. The cause was the same as with Android: ChromeOS held most of Linux's memory in
+small pages, because Android had already locked most of the large ones. Using a new page took 355 µs, against 6 µs in a large page.
+
+**Fix:** a fixed 2 GB without a balloon (`guest/android-memory/baguette_dev.conf`), reserved by the same helper, and 8 GB instead of 7 for the VM.
+ChromeOS gets the 2 GB back when Linux stops. The helper needed four changes:
+
+- **8 GB turned large pages off.** From 7 GB, ChromeOS sets `shmem_enabled` to `advise`, so only memory marked with `MADV_HUGEPAGE` gets large pages. The helper used `fallocate()`, got small pages for
+  Android too, and reported success. It now marks the memory, and its log says how much really is in large pages.
+- **File cache was in the way.** After some hours most free memory is file cache. The helper drops clean cache, once per VM.
+- **Free pages were hidden.** Each processor keeps thousands of free pages for itself, and `compact_memory` doesn't collect them. Asking for large pages does, so the helper asks for some and gives them back.
+- **Two VMs at once.** Each VM gets its own process, which sleeps until the VM ends.
+
+| Linux environment, Android running | Before | After |
+|---|---|---|
+| Using a new page, median (`tests/nested-memory/page-cost.c`) | 355 µs | 1.2 µs |
+| First OpenGL picture of a GTK window (`tests/linux/gtk-gl.py`) | more than 6 s | 0.8 s, then 0.1 s |
+| Pictures per second in that window | 27 | 58–60 |
+
+A game in Android runs as before with Linux open next to it: 50–53 updates per second, no gap over 50 ms.
+
+With the memory full of cache, the old helper reserved 64 of 256 MB. The new one got everything in 15 of 16 runs
+(`tests/android-memory/reserve-two.c`), before the change for 8 GB.
+
 ## Android was slow at mapping memory
 
 **Cause:** Android's kernel maps files 16 pages at a time. For every page it asks the processor whether it marks used pages by itself, by reading

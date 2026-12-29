@@ -38,7 +38,8 @@ Known limits:
 - The app's whole way from the download to Android hasn't been done in one go. Its parts have been tested, the download with a small file.
 - After a reset, ChromeOS's welcome screen comes up properly; signing in to Google and Android haven't been tried after one.
 - Games have not been tested. MSAA is accepted but has no effect.
-- The VM takes 7 GB. On a Mac with 16 GB, expect swapping.
+- The VM takes 8 GB. On a Mac with 16 GB, expect swapping.
+- The Linux environment gets a fixed 2 GB and draws OpenGL with the processor. To change its size, edit `/usr/local/vms/etc/baguette_dev.conf` in ChromeOS and restart Linux.
 
 ## How it fits together
 
@@ -99,7 +100,7 @@ like pulling the plug.
 |---|---|---|
 | `VM_FILES` | `work/rauru-vm` | Folder with QEMU and its libraries |
 | `KERNEL` | `work/vmlinuz-r158-6.6.E` | Guest kernel |
-| `VM_MEM`, `VM_SMP` | `7G`, `8` | Android takes 3.5 GB of it, for as long as it runs |
+| `VM_MEM`, `VM_SMP` | `8G`, `8` | Android takes 3.5 GB of it and Linux 2 GB, for as long as they run |
 | `SSH_PORT` | `9555` | Port on 127.0.0.1 for SSH |
 | `TPM` | `1` | `0` starts without a TPM |
 | `COCOA_EXTRA` | `,auto-release=on,trackpad=on` | Empty: click to capture the mouse, and no touchpad gestures |

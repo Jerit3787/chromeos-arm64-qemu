@@ -29,8 +29,11 @@
 | `video/exo-yv12.c` | The guest, with a desktop | Chrome shows YV12 and NV12 buffers as Android makes them; look for color bars |
 | `../guest/mac-video/vda-test.c`, `vea-test.c`, `yv12-test.c` | The guest | The video library's decoder and encoder, also inside crosvm's sandbox rules; buffers for video frames |
 | `android-memory/reserve-test.c` | The guest | Whether `vm-reserve-memory` gets large pages when free memory is broken up, and whether a VM keeps them when memory runs out |
+| `android-memory/reserve-two.c` | The guest | The same with several VMs at once, also with the memory full of file cache: large pages, giving memory back, and the helper's own processor use |
+| `android-memory/linux-vm.sh` | The guest | How fast new memory is in a small Linux VM with small pages, a balloon or a fixed size |
+| `linux/gtk-gl.py` | The Linux environment | How long a GTK window takes to show its first OpenGL picture |
 | `android-memory/all-large.sh` | The guest, with Android running | Whether all memory that Android uses is in large pages |
-| `nested-memory/` | The guest | Speed of a nested VM with small and large pages. The scripts expect their files in `/tmp` and `/usr/local/nb` |
+| `nested-memory/` | The guest | Speed of a nested VM with small and large pages. The scripts expect their files in `/tmp` and `/usr/local/nb`. `page-cost.c` times new pages |
 | `audio/kmsg-stall.sh`, `kmsg-stall.c` | The guest | How long Android's kernel messages hold up its processors |
 | `audio/stalls.c` | The guest | Whether the VM's processors or the sound buffer run late |
 | `audio/gap.py` | Anywhere | Reads a kernel trace and shows what Android's processors did before a sound gap |
