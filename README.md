@@ -99,7 +99,7 @@ like pulling the plug.
 |---|---|---|
 | `VM_FILES` | `work/rauru-vm` | Folder with QEMU and its libraries |
 | `KERNEL` | `work/vmlinuz-r158-6.6.E` | Guest kernel |
-| `VM_MEM`, `VM_SMP` | `7G`, `8` | Android takes 4 GB of it |
+| `VM_MEM`, `VM_SMP` | `7G`, `8` | Android takes 3.5 GB of it, for as long as it runs |
 | `SSH_PORT` | `9555` | Port on 127.0.0.1 for SSH |
 | `TPM` | `1` | `0` starts without a TPM |
 | `COCOA_EXTRA` | `,auto-release=on,trackpad=on` | Empty: click to capture the mouse, and no touchpad gestures |

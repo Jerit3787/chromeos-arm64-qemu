@@ -29,8 +29,8 @@ anything goes wrong. `tools/guest_update.py IMAGE PACK --list` shows what would 
 | `guest/mac-video/mac-videod`, `mac-videod.conf`, `org.qemu.MacVideo.conf` | `/usr/sbin/`, `/etc/init/`, `/etc/dbus-1/system.d/` | Passes video to the Mac |
 | `guest/ucm/*` | `/usr/share/alsa/ucm/` | Sound; the default timing left gaps |
 | `guest/android-kernel/patch.py` | changes `/opt/google/vms/android/vmlinux` | Android maps memory faster |
-| `guest/android-memory/arcvm_dev.conf` | `/usr/local/vms/etc/arcvm_dev.conf` | 4 GB for Android, no balloon, no text console |
-| `guest/android-memory/vm-reserve-memory`, `zz-reserve-memory.conf` | `/usr/sbin/`, `/etc/init/` | Reserves that memory in large pages |
+| `guest/android-memory/arcvm_dev.conf` | `/usr/local/vms/etc/arcvm_dev.conf` | 3.5 GB for Android, no balloon, no text console |
+| `guest/android-memory/vm-reserve-memory`, `zz-reserve-memory.conf` | `/usr/sbin/`, `/etc/init/` | Reserves that memory in large pages and locks it |
 | `guest/android-memory/zz-compaction.conf` | `/etc/init/` | Stops the kernel from moving Android's memory around |
 | `guest/wrappers/virgl_render_server` | `/usr/libexec/` | Starts the render server without one of its sandbox rules. Made for Lavapipe; not tried without it since |
 | `guest/wrappers/arc-prepare-host-generated-dir` | `/usr/sbin/` | Multiplies Android's watchdog timeouts by 60, from when its first start took 44 minutes; may no longer be needed |

@@ -22,6 +22,8 @@
 | `android/pte-test.sh`, `pte-init.c` | The guest | How long Android's kernel takes to map or copy a page |
 | `video/exo-yv12.c` | The guest, with a desktop | Chrome shows YV12 and NV12 buffers as Android makes them; look for color bars |
 | `../guest/mac-video/vda-test.c`, `vea-test.c`, `yv12-test.c` | The guest | The video library's decoder and encoder, also inside crosvm's sandbox rules; buffers for video frames |
+| `android-memory/reserve-test.c` | The guest | Whether `vm-reserve-memory` gets large pages when free memory is broken up, and whether a VM keeps them when memory runs out |
+| `android-memory/all-large.sh` | The guest, with Android running | Whether all memory that Android uses is in large pages |
 | `nested-memory/` | The guest | Speed of a nested VM with small and large pages. The scripts expect their files in `/tmp` and `/usr/local/nb` |
 | `audio/kmsg-stall.sh`, `kmsg-stall.c` | The guest | How long Android's kernel messages hold up its processors |
 | `audio/stalls.c` | The guest | Whether the VM's processors or the sound buffer run late |

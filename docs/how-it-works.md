@@ -81,6 +81,20 @@ are left for new ones. Random access to small pages is thousands of times slower
 | Fixed size | 28.3 s |
 | Fixed size, reserved at the start | 4.5 s |
 
+Reserving wasn't enough. After a fresh setup the Play Store still hadn't opened after five minutes, with 400 MB of Android's memory in small pages:
+
+- **It didn't all fit.** The helper left the last 768 of 4096 MB alone because ChromeOS had little memory left. Android used it anyway, in small pages. Android now gets 3584 MB.
+- **Free memory was broken up.** The helper gave up when there were no free 2 MB blocks. It now lets the kernel move memory together first.
+- **Reserved memory was taken back.** When ChromeOS ran short after the sign-in, the kernel split large pages that Android hadn't used yet and swapped them out. The helper now locks
+  them while Android runs, so other programs are swapped instead.
+
+| `tests/android-memory/reserve-test.c` in ChromeOS | Before | After |
+|---|---|---|
+| 384 MB, free memory broken up | 64–192 MB in large pages | all |
+| 512 MB, then another program uses up the memory | 0 MB still in large pages | all |
+
+Right after a sign-in, Android now starts within 15 s and the Play Store opens in 4.6 s (one run). `tests/android-memory/all-large.sh` checks a running Android.
+
 ## Android was slow at mapping memory
 
 **Cause:** Android's kernel maps files 16 pages at a time. For every page it asks the processor whether it marks used pages by itself, by reading
