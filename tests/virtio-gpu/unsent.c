@@ -11,7 +11,7 @@
 #include <time.h>
 #include <virglrenderer.h>
 #include <virgl_protocol.h>
-struct virgl_box { uint32_t x, y, z, w, h, d; };
+#include <virgl_hw.h>
 #define PLATFORM_ANGLE 0x3202
 static EGLDisplay dpy; static EGLConfig cfg; static EGLContext first;
 static virgl_renderer_gl_context mk(void *c, int s, struct virgl_renderer_gl_ctx_param *p) { (void)c; (void)s; EGLint a[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE}; return eglCreateContext(dpy, cfg, p->shared ? eglGetCurrentContext() : first, a); }
@@ -76,6 +76,8 @@ int main(int argc, char **argv) {
    static float q[16] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1}; struct iovec qv = {q, sizeof q}; struct virgl_box qb = {0, 0, 0, sizeof q, 1, 1};
    struct virgl_renderer_resource_create_args va = {.handle = VBO, .target = 0, .format = 64, .bind = 1 << 4, .width = sizeof q, .height = 1, .depth = 1, .array_size = 1}; virgl_renderer_resource_create(&va, 0, 0); virgl_renderer_ctx_attach_resource(1, VBO); virgl_renderer_transfer_write_iov(VBO, 1, 0, 0, 0, &qb, 0, &qv, 1);
    res(OUT, RGBA, TEX | RT, 1, N * 4); res(21, RGBA, TEX, 1, N * 4); fill(S, 555); memcpy(mem[21], S, N * 4); send(21); fill(A, 1); fill(B, 99999); fill(X, 777);
+   { uint32_t ver, size; virgl_renderer_get_cap_set(2, &ver, &size); union virgl_caps *caps = calloc(1, size); virgl_renderer_fill_caps(2, ver, caps); void (*gi)(unsigned, int *) = (void *)eglGetProcAddress("glGetIntegerv"); int f = 0, v = 0; eglMakeCurrent(dpy, 0, 0, first); gi(0x8872, &f); gi(0x8B4C, &v);
+      char t[100]; snprintf(t, 100, "limit: the guest may use %u textures in a shader, the host allows %d and %d", caps->v2.max_texture_samplers, f, v); yes(t, caps->v2.max_texture_samplers >= 16 && (int)caps->v2.max_texture_samplers <= f && (int)caps->v2.max_texture_samplers <= v); virgl_renderer_force_ctx_0(); free(caps); }
    setup(); surface(10, OUT, RGBA); target(10); if (go()) { printf("setup refused\n"); return 2; }
    res(20, RGBA, TEX, 1, N * 4); memcpy(mem[20], A, N * 4); send(20); look("ordinary texture, sent", 20, RGBA, A); memcpy(mem[20], B, N * 4); look("ordinary texture, memory changed later", 20, RGBA, A); gone(20);   /* the program's own business */
    if (argc > 1) { double t[2]; for (int s = 0; s < 2; s++) { int m = s ? SHARED | SW : 0; res(20, RGBA, TEX | m, 1, N * 4); send(20); view(80, 20, RGBA); view(81, 21, RGBA); views(80, 81); go(); double b = now(); for (int i = 0; i < 20000; i++) draw(), n > 4000 ? go() : 0; go(); t[s] = (now() - b) / 20000 * 1e3; gone(20); cmd(VIRGL_CCMD_DESTROY_OBJECT, VIRGL_OBJECT_SAMPLER_VIEW, 1); put(80); cmd(VIRGL_CCMD_DESTROY_OBJECT, VIRGL_OBJECT_SAMPLER_VIEW, 1); put(81); go(); } printf("one draw: %.2f us ordinary, %.2f us with a shared picture\n", t[0], t[1]); return 0; }

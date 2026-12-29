@@ -237,6 +237,15 @@ Mac, and nothing told the Mac to update it, so an app only became dark and seeme
 **Fix:** virglrenderer updates such a texture from the guest's memory just before it is read, unless the GPU drew into it or the guest already sent it
 (`virglrenderer-refresh-from-guest.patch`). The guest needs no change.
 
+### The Linux Terminal froze the screen
+
+Chrome draws the desktop and all web pages with one OpenGL context. virglrenderer told the guest that a shader may use
+32 textures, but ANGLE on Metal allows 16. Opening the Terminal of the Linux environment froze the whole screen: its
+drawing used more than 16, the Mac refused the program, and virglrenderer then dropped everything that Chrome drew.
+Now the guest gets the Mac's real limit, and only the draws of a refused program are skipped
+(`virglrenderer-refused-programs.patch`). The second part is needed anyway: Mesa in ChromeOS always promises 4096
+uniform vectors, and the Mac allows 1024.
+
 ## IPv6 connections hung
 
 QEMU's network offered the VM IPv6 although the Mac's own connection had none, so an IPv6 connection hung until its timeout instead of failing at once. `start-rauru.sh` turns it off

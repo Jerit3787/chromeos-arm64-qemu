@@ -8,6 +8,7 @@
 | `virtio-gpu/upload-guest.c` | The guest | The same from inside ChromeOS |
 | `virtio-gpu/unsent.c` | Mac | Pictures in shared memory that the guest never sent are shown, and what the GPU drew is kept: `TEST=unsent` before `upload-pieces.sh` |
 | `virtio-gpu/unsent-guest.c` | The guest | The same with ChromeOS's own minigbm and OpenGL |
+| `virtio-gpu/limits-guest.c` | The guest | Programs may use as many textures as OpenGL says, and one that the Mac refuses doesn't stop other drawing |
 | `qemu/notify-lock.py` | Mac | The VM's processors don't wait for QEMU's lock when they notify a device or switch to a VM of their own |
 | `app/test_setup.py`, `app/test_guest_update.py` | Mac | Making a disk, and adding drivers to an image or undoing it; with small made-up images. Need `e2fsprogs` |
 | `input/test-cocoa-pointer.c` | Mac | When the window lets the mouse go, and which touches are gestures |
