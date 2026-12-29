@@ -3,7 +3,7 @@
 
   collect_libs.py CHROMEOS GENERIC OUT
     CHROMEOS   the unpacked disk image named in guest/source.json: its minigbm, patched with guest/minigbm/patch.py
-    GENERIC    a ChromiumOS arm64-generic VM image (tested with R129): Mesa's OpenGL files
+    GENERIC    a ChromiumOS arm64-generic VM image (tested with R158-16868.39.0): Mesa's OpenGL files
     OUT        the BIN folder of tools/make_pack.sh
 The images are only read."""
 import subprocess, sys, tempfile

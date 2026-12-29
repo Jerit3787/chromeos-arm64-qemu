@@ -132,12 +132,14 @@ such as `work/guest-bin`:
 | `libminigbm.so`, and in `mesa/` `libEGL.so.1.4.0`, `libGLESv2.so.2.1.0`, `libglapi.so.0.0.0`, `virtio_gpu_dri.so` | `tools/collect_libs.py`, see below |
 | In `mesa/`: `libxshmfence.so.1.0.0`, `libedit.so.2.0.72`, `libffi.so.8.1.4`, `libstdc++.so.6.0.33` | Ubuntu 24.04 arm64: `libxshmfence1`, `libedit2`, `libffi8`, `libstdc++6`. Only the first is needed by the files above; the others are left over |
 
-Chrome's OpenGL files come from an R129 `arm64-generic` ChromiumOS VM image (`gs://chromiumos-image-archive/arm64-generic-vm-public/`), and minigbm from
+Chrome's OpenGL files (Mesa 22.0.1) come from the `arm64-generic` ChromiumOS VM image of the same version,
+[`chromiumos_base_image.tar.xz`](https://storage.googleapis.com/chromiumos-image-archive/arm64-generic-vm-public/R158-16868.39.0/chromiumos_base_image.tar.xz) (642 MB, 11 GB unpacked).
+The official image has only a Mali driver, and the generic one has neither Android nor the programs that run it, so both are needed. minigbm comes from
 the ChromeOS image that `guest/source.json` names. Unpack both, then:
 
 ```bash
 brew install e2fsprogs
-tools/collect_libs.py chromeos_16868.39.0_rauru_recovery_*.bin chromiumos_test_image.bin work/guest-bin
+tools/collect_libs.py chromeos_16868.39.0_rauru_recovery_*.bin chromiumos_base_image.bin work/guest-bin
 tools/make_pack.sh work/guest-pack work/guest-bin
 ```
 

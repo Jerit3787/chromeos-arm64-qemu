@@ -1,4 +1,4 @@
-{"version": "2026.12.29-5",
+{"version": "2026.12.29-6",
  "files": [
   {"from": "bin/libvda.so", "to": "/usr/lib64/libvda.so", "mode": "755", "label": "cros_system_file"},
   {"from": "bin/libminigbm.so", "to": "/usr/lib64/libminigbm.so.1.0.0", "mode": "755", "label": "cros_system_file"},
