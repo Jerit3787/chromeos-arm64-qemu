@@ -18,8 +18,8 @@ class Vm:
         self.caps = struct.unpack('>II', self.ctrl(GET_CAPABILITY, b'', 8))
         self.d, theirs = socket.socketpair(); self.d.settimeout(20)
         self.c.sendmsg([struct.pack('>I', SET_DATAFD)], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [theirs.fileno()]))])
-        theirs.close()
         assert self.rd(self.c, 4) == bytes(4)
+        theirs.close()                                          # after the answer, as QEMU does: macOS can break a socket that is closed while on its way
         self.power_on()
     @staticmethod
     def rd(s, n):
@@ -56,6 +56,8 @@ class Vm:
 
 def slurp(p):
     with open(p, 'rb') as f: return f.read()
+CLEAR = 0x434c
+def auth(pw): return struct.pack('>IIHBH', 9 + len(pw), 0x40000009, 0, 0, len(pw)) + pw
 H = lambda b: hashlib.sha256(b).digest()
 PATH = bytes(32) * 3 + H(bytes(128)) * 3           # an empty tree with 4 children per node, 2 levels
 LE, HE, RS = b'L' * 32, b'H' * 32, b'R' * 32
@@ -71,7 +73,11 @@ class T(unittest.TestCase):
             if v.p.poll() is None: v.p.kill(); v.p.wait()
             if v.p.stderr: v.p.stderr.close()
             v.c.close(); v.d.close()
-        shutil.rmtree(self.s)
+        for i in range(100):                                    # a killed helper's swtpm takes a moment to go
+            try: shutil.rmtree(self.s); break
+            except OSError:
+                if i == 99: raise
+                time.sleep(.05)
     def vm(self):
         v = Vm(self.s); self.vms.append(v); return v
     def tree(self, v):
@@ -138,5 +144,28 @@ class T(unittest.TestCase):
         self.vm(); a = slurp(self.s + '/device-key'); self.assertEqual(os.stat(self.s + '/device-key').st_mode & 0o77, 0)
         t = tempfile.mkdtemp(prefix='ct', dir='/tmp'); v = Vm(t); self.vms.append(v); b = slurp(t + '/device-key'); shutil.rmtree(t)
         self.assertEqual(len(a), 32); self.assertNotEqual(a, b)
+    # A ChromeOS reset asks the firmware to clear the TPM at the next power-on (vendor command CLEAR).
+    def own(self, v, old, new):
+        rc, _ = v.cmd(0x129, struct.pack('>I', 0x40000001) + auth(old) + struct.pack('>H', len(new)) + new, tag=0x8002); return rc  # HierarchyChangeAuth(owner)
+    def lock_clear(self, v):
+        return v.cmd(0x127, struct.pack('>I', 0x4000000a) + auth(b'') + b'\1', tag=0x8002)[0]                                     # ClearControl(lockout, disable)
+    def index(self, v):
+        return v.cmd(0x169, struct.pack('>I', 0x1800004))[0]
+    def define(self, v, pw):
+        pub = struct.pack('>IHIHH', 0x1800004, 0xb, 0x00020002, 0, 8)                                                              # OWNERWRITE, OWNERREAD
+        return v.cmd(0x12a, struct.pack('>I', 0x40000001) + auth(pw) + bytes(2) + struct.pack('>H', len(pub)) + pub, tag=0x8002)[0]
+    def test_clear_waits_for_power_on(self):
+        v = self.vm(); self.assertEqual(self.own(v, b'', b'secret'), 0); self.assertEqual(self.define(v, b'secret'), 0); self.assertEqual(self.lock_clear(v), 0)
+        self.assertEqual(v.cmd(0x20000000, struct.pack('>H', CLEAR))[0], 0)
+        self.assertEqual(self.index(v), 0, 'cleared too early'); v.power_on()
+        self.assertNotEqual(self.index(v), 0, 'the old index is still there'); self.assertEqual(self.own(v, b'', b'second'), 0, 'the old owner password is still set')
+        v.power_on(); self.assertEqual(self.own(v, b'second', b''), 0, 'cleared twice')
+        self.assertEqual(v.cmd(0x169, struct.pack('>I', 0x1001007))[0], 0, "the firmware's index is gone")
+    def test_clear_request_survives_quitting(self):
+        v = self.vm(); self.assertEqual(self.own(v, b'', b'secret'), 0); self.assertEqual(v.cmd(0x20000000, struct.pack('>H', CLEAR))[0], 0)
+        v.close(); v = self.vm(); self.assertEqual(self.own(v, b'', b''), 0)
+    def test_no_clear_without_request(self):
+        v = self.vm(); self.assertEqual(self.own(v, b'', b'secret'), 0); v.power_on(); v.close(); v = self.vm()
+        self.assertNotEqual(self.own(v, b'', b''), 0); self.assertEqual(self.own(v, b'secret', b''), 0)
 
 if __name__ == '__main__': unittest.main()

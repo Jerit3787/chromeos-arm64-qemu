@@ -28,6 +28,11 @@ The rest of this page is about the newer one.
 | Video decoding on the Mac | H.264, HEVC and VP9, through VideoToolbox; no AV1 or VP8 |
 | Sound | Works |
 | Battery | ChromeOS shows the Mac's battery |
+| Trackpad | Scrolling and swipes with two to five fingers reach ChromeOS; the Mac leaves them alone meanwhile |
+| Mouse | Goes in and out of the window by itself |
+| Setup | An app downloads ChromeOS from Google, makes the disk and adds the drivers; later it only updates the drivers |
+| ChromeOS updates | Blocked on purpose: they would replace the drivers |
+| ChromeOS reset ("powerwash") | Works, and also clears the TPM |
 | TPM 2.0 and sign-in with a PIN | Works, with `swtpm` and a small helper |
 | Network in ChromeOS and Android | Works |
 
@@ -38,6 +43,8 @@ Known limits:
 - No hardware video encoding: ChromeOS's encoder for Android doesn't start.
 - A sound gap now and then is still possible; the fix has only been in use briefly.
 - Idle suspend has to be off: the VM froze when ChromeOS went to sleep by itself.
+- The app's whole way from the download to Android hasn't been done in one go. Its parts have been tested, the download with a small file.
+- After a reset, ChromeOS's welcome screen comes up properly; signing in to Google and Android haven't been tried after one.
 - Games have not been tested. MSAA is accepted but has no effect.
 - The VM takes 7 GB. On a Mac with 16 GB, expect swapping.
 
@@ -62,7 +69,7 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 
 | Change | Where | Why |
 |---|---|---|
-| QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, video port, hardware ID | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS |
+| QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, video port, hardware ID, touchpad | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS |
 | virglrenderer: ES 3.0, MSAA fallbacks and video frames for Metal | [fork](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-split-yuv), [patches](patches/) | Chrome needs ES 3.0; NV12 and YV12 need a texture per plane |
 | Guest kernel 6.6: config and four patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; two KVM bugs that stopped Android; battery charge |
 | Venus driver for hosts with MoltenVK | [patch](patches/mesa-25.2.8-venus-moltenvk.patch) | Shared pictures and fences, which macOS can't export |
@@ -70,6 +77,7 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 | Video decoder for Android | [guest/mac-video](guest/mac-video) | There is no video hardware in the VM |
 | Android's memory and console | [guest/android-memory](guest/android-memory) | Small pages and a slow text console held Android up |
 | TPM with PinWeaver | [tpm](tpm) | ChromeOS offers no PIN without it |
+| App, setup and driver updates | [app](app), [tools](tools), [guest/pack.json](guest/pack.json) | Nobody should have to prepare an image by hand |
 
 [docs/how-it-works.md](docs/how-it-works.md) explains the problems, the evidence and the fixes. For the older setup see also the
 [11.1.3 branch](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.1.3) and the 5.15 and Lavapipe patches.
@@ -77,16 +85,23 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 ## Use it
 
 1. Build QEMU, the graphics libraries, the kernel and the guest programs: [docs/building.md](docs/building.md).
-2. Prepare your own ChromeOS disk image: [docs/guest-image.md](docs/guest-image.md). This is the hard part, and
-   it is not a one-command process.
-3. Start it:
+   This is the hard part: there is nothing prebuilt to download.
+2. Put the guest programs into a driver pack: [The driver pack](docs/building.md#the-driver-pack).
+3. Build the app and open it. It downloads ChromeOS from Google (1.8 GB), makes `images/chromeos.bin` and starts it. Keep it in this folder.
 
    ```bash
-   ./start-rauru.sh images/chromeos.bin chromeos
+   app/build.sh && open "ChromeOS VM.app"
    ```
 
-Click the window to capture the mouse; Ctrl+Option+G releases it. `./vmctl.sh ssh chromeos` opens a shell if your
-image has sshd set up. Shut down from ChromeOS or with `shutdown -h now`; `./vmctl.sh stop chromeos` is like pulling the plug.
+Without the app, `python3 tools/setup.py` does the same preparation and `./start-rauru.sh` starts the VM.
+[docs/guest-image.md](docs/guest-image.md) says what is changed in ChromeOS.
+
+The mouse goes to ChromeOS when it enters the window, and comes back when you keep pushing against an edge or press Ctrl+Option+G. While ChromeOS
+has it, the Mac's Dock hides and Command-Tab and the Mac's own swipes are off. ChromeOS scrolls the other way than a Mac; change that in its
+touchpad settings.
+
+`./vmctl.sh ssh chromeos` opens a shell. Shut down from ChromeOS, by quitting the app, or with `shutdown -h now`; `./vmctl.sh stop chromeos` is
+like pulling the plug.
 
 | Variable | Default | |
 |---|---|---|
@@ -95,6 +110,8 @@ image has sshd set up. Shut down from ChromeOS or with `shutdown -h now`; `./vmc
 | `VM_MEM`, `VM_SMP` | `7G`, `8` | Android takes 4 GB of it |
 | `SSH_PORT` | `9555` | Port on 127.0.0.1 for SSH |
 | `TPM` | `1` | `0` starts without a TPM |
+| `COCOA_EXTRA` | `,auto-release=on,trackpad=on` | Empty: click to capture the mouse, and no touchpad gestures |
+| `DISK_EXTRA` | `,removable=on` | Empty: ChromeOS may update itself, which breaks this setup |
 
 The older setup starts with `KERNEL=work/vmlinuz-r158-thp2.A ./run-vm-gpu.sh images/chromeos.bin chromeos`; its settings are at the
 top of the script.

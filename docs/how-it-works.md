@@ -76,7 +76,7 @@ Pointer authentication broke R158 binaries under HVF on the M4. The launchers tu
 
 ## No mouse pointer
 
-ChromeOS takes QEMU's `usb-tablet` for a touchscreen and hides the pointer. `run-vm-gpu.sh` uses `usb-mouse`, which is why the
+ChromeOS takes QEMU's `usb-tablet` for a touchscreen and hides the pointer. The scripts use `usb-mouse`, which is why the
 window captures the mouse.
 
 ## The clock was a day behind
@@ -151,6 +151,33 @@ Android was ready 20 s after its start, against 44 s the time before (one start 
 QEMU's `swtpm` support gives ChromeOS a TPM, but ChromeOS only offers a PIN if the chip has PinWeaver, Google's check that limits wrong guesses.
 `tpm/cros-tpm` sits between QEMU and swtpm, answers those commands with Google's own PinWeaver source, and sets the TPM up as a Chromebook's firmware would.
 It protects nothing from someone who can read the Mac's files.
+
+On a disk made for another board, ChromeOS said it couldn't verify the PIN, and then offered to reset itself over and over. `rauru` encrypts home folders in a
+way (`IV_INO_LBLK_64`) that needs ext4's `stable_inodes` feature, which that disk didn't have. `tools/setup.py` turns it on.
+
+## A reset left ChromeOS unusable
+
+The welcome screen came back, but the TPM still belonged to the old installation, whose password the reset had erased. A Chromebook's firmware clears
+the TPM when ChromeOS asks for it (`crossystem clear_tpm_owner_request`). There is no such firmware here, so `guest/reset/clobber-state` runs before ChromeOS's own
+one and sends a private command to `tpm/cros-tpm`, which clears the TPM at the next start.
+
+## Keeping ChromeOS from updating itself
+
+An update would replace the system partition, and the drivers with it. The disk is marked as removable (`removable=on`), and ChromeOS never
+updates itself when it runs from one: "Updates permanently disabled". Its add-ons, Android among them, still install.
+
+## Trackpad and mouse
+
+One finger moves the Mac's pointer, and QEMU passes it on as a mouse. Two or more fingers go to a new device, `virtio-touchpad`, and ChromeOS makes scrolling,
+pinches and swipes out of them itself.
+
+The mouse is caught when it enters the window (`auto-release=on`). QEMU can't see the end of the guest's screen directly, but the guest reports where its
+cursor is: if it stays at an edge while you keep pushing, the mouse goes back to the Mac.
+
+**Three-finger swipes also opened Mission Control.** macOS sends them to the Dock apart from the touches a window gets. Holding them back with an event tap
+needs a permission that gives the app control of the whole Mac on macOS 27.3. Turning process switching off while ChromeOS has the mouse
+(`NSApplication.presentationOptions`) also stops them and needs none. Apple doesn't document that. It was tried with real swipes up
+(`tests/input/swipe-test.swift`). Sideways swipes haven't been checked on a Mac with several desktops.
 
 ## Debugging Android
 

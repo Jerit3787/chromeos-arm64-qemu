@@ -4,6 +4,12 @@
 |---|---|---|
 | `virtio-gpu/test_hostmem_map.py` | Mac | The guest really sees host blob memory that QEMU maps for it |
 | `virtio-gpu/test_scanout.py` | Mac | Scanout formats, sub-rectangles, scaling and disabling; opens windows and needs Screen Recording permission |
+| `app/test_setup.py`, `app/test_guest_update.py` | Mac | Making a disk, and adding drivers to an image or undoing it; with small made-up images. Need `e2fsprogs` |
+| `input/test-cocoa-pointer.c` | Mac | When the window lets the mouse go, and which touches are gestures |
+| `input/test-cocoa-capture.m` | Mac | The options that keep the Mac from acting on swipes |
+| `input/swipe-test.swift` | Mac, with a hand | Whether macOS really ignores three-finger swipes with those options. Asks for six swipes; `--see` checks the test itself |
+| `input/fingers.py` | Mac, with a running VM | Moves made-up fingers on the VM's touchpad |
+| `../tpm/test-cros-tpm.py` | Mac | The TPM helper; `make -C tpm test` |
 | `lavapipe/dmabuf-height.c` | Linux arm64; the host-copy part needs a virtio-gpu guest | Lavapipe accepts unpadded dma-bufs, and its pictures reach the host |
 | `kernel/udmabuf-unmap.c` | The guest | A dma-buf stays valid after its memfd is closed. On an unfixed kernel this triggers a kernel BUG report, so use a throwaway VM |
 | `venus/vkprobe.c`, `fence-fd.c`, `yuv-import.c`, `thread-exit.c` | The guest | The Venus driver: drawing, fences, video frames, unloading. `vkprobe` needs `vert.h` and `frag.h` as below |
@@ -20,6 +26,14 @@ The `virtio-gpu` tests boot a tiny guest program, not ChromeOS. They need Homebr
 
 ```bash
 QEMU_BIN=/path/to/qemu-system-aarch64 GPU_PREFIX=/path/to/prefix python3 tests/virtio-gpu/test_hostmem_map.py
+```
+
+The `input` tests need the QEMU source:
+
+```bash
+cc -Wall -Wextra -I /path/to/qemu/ui -o pointer tests/input/test-cocoa-pointer.c && ./pointer
+cc -Wall -Wextra -I /path/to/qemu/ui -framework AppKit -o capture tests/input/test-cocoa-capture.m && ./capture
+swiftc -o swipe-test tests/input/swipe-test.swift && ./swipe-test
 ```
 
 For the Lavapipe test:

@@ -1,0 +1,907 @@
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 38c338d..30097d1 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -22,6 +22,7 @@
+ #define VIRTIO_ID_NAME_MOUSE        "QEMU Virtio Mouse"
+ #define VIRTIO_ID_NAME_TABLET       "QEMU Virtio Tablet"
+ #define VIRTIO_ID_NAME_MULTITOUCH   "QEMU Virtio MultiTouch"
++#define VIRTIO_ID_NAME_TOUCHPAD     "QEMU Virtio Touchpad"
+ 
+ /* ----------------------------------------------------------------- */
+ 
+@@ -535,6 +536,207 @@ static const TypeInfo virtio_multitouch_info = {
+ 
+ /* ----------------------------------------------------------------- */
+ 
++/*
++ * A laptop's touchpad: it reports where the fingers are, and the guest turns
++ * that into scrolling, pinches and swipes. It gets the same events as the
++ * touchscreen above, so only use one of them.
++ */
++#define TOUCHPAD_PRESSURE       60
++#define TOUCHPAD_WIDTH_MM       130
++#define TOUCHPAD_HEIGHT_MM      81
++
++static void virtio_touchpad_event(DeviceState *dev, QemuConsole *src,
++                                  QemuInputEvent *evt)
++{
++    VirtIOTouchpad *tp = VIRTIO_TOUCHPAD(dev);
++    int s;
++
++    if (evt->type != INPUT_EVENT_KIND_MTT) {
++        return;
++    }
++    s = evt->mtt.slot;
++    if (s < 0 || s >= VIRTIO_TOUCHPAD_SLOTS) {
++        return;
++    }
++    switch (evt->mtt.type) {
++    case INPUT_MULTI_TOUCH_TYPE_BEGIN:
++        tp->slot[s].down = true;
++        tp->slot[s].id = evt->mtt.tracking_id & 0xffff;
++        break;
++    case INPUT_MULTI_TOUCH_TYPE_END:
++    case INPUT_MULTI_TOUCH_TYPE_CANCEL:
++        tp->slot[s].down = false;
++        break;
++    case INPUT_MULTI_TOUCH_TYPE_DATA:
++        if (evt->mtt.axis == INPUT_AXIS_X) {
++            tp->slot[s].x = evt->mtt.value;
++        } else {
++            tp->slot[s].y = evt->mtt.value;
++        }
++        break;
++    default:
++        break;
++    }
++    tp->slot[s].changed = true;
++}
++
++static void touchpad_send(VirtIOInput *vinput, int type, int code, int value)
++{
++    virtio_input_event event = {
++        .type  = cpu_to_le16(type),
++        .code  = cpu_to_le16(code),
++        .value = cpu_to_le32(value),
++    };
++
++    virtio_input_send(vinput, &event);
++}
++
++static void virtio_touchpad_sync(DeviceState *dev)
++{
++    static const int tool[] = {
++        0, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP,
++        BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP,
++    };
++    VirtIOTouchpad *tp = VIRTIO_TOUCHPAD(dev);
++    VirtIOInput *vinput = VIRTIO_INPUT(dev);
++    int first = -1, fingers = 0;
++    bool any = false;
++
++    for (int s = 0; s < VIRTIO_TOUCHPAD_SLOTS; s++) {
++        if (tp->slot[s].down) {
++            first = first < 0 ? s : first;
++            fingers++;
++        }
++        if (!tp->slot[s].changed) {
++            continue;
++        }
++        tp->slot[s].changed = false;
++        any = true;
++        touchpad_send(vinput, EV_ABS, ABS_MT_SLOT, s);
++        if (!tp->slot[s].down) {
++            touchpad_send(vinput, EV_ABS, ABS_MT_TRACKING_ID, -1);
++            continue;
++        }
++        touchpad_send(vinput, EV_ABS, ABS_MT_TRACKING_ID, tp->slot[s].id);
++        touchpad_send(vinput, EV_ABS, ABS_MT_POSITION_X, tp->slot[s].x);
++        touchpad_send(vinput, EV_ABS, ABS_MT_POSITION_Y, tp->slot[s].y);
++        touchpad_send(vinput, EV_ABS, ABS_MT_PRESSURE, TOUCHPAD_PRESSURE);
++    }
++    if (!any) {
++        return;     /* the mouse's or keyboard's sync */
++    }
++    if (first >= 0) {
++        touchpad_send(vinput, EV_ABS, ABS_X, tp->slot[first].x);
++        touchpad_send(vinput, EV_ABS, ABS_Y, tp->slot[first].y);
++    }
++    touchpad_send(vinput, EV_ABS, ABS_PRESSURE, first >= 0 ? TOUCHPAD_PRESSURE : 0);
++    if (fingers != tp->fingers) {
++        if (tp->fingers) {
++            touchpad_send(vinput, EV_KEY, tool[tp->fingers], 0);
++        } else {
++            touchpad_send(vinput, EV_KEY, BTN_TOUCH, 1);
++        }
++        if (fingers) {
++            touchpad_send(vinput, EV_KEY, tool[fingers], 1);
++        } else {
++            touchpad_send(vinput, EV_KEY, BTN_TOUCH, 0);
++        }
++        tp->fingers = fingers;
++    }
++    touchpad_send(vinput, EV_SYN, SYN_REPORT, 0);
++}
++
++static const QemuInputHandler virtio_touchpad_handler = {
++    .name  = VIRTIO_ID_NAME_TOUCHPAD,
++    .mask  = INPUT_EVENT_MASK_MTT,
++    .event = virtio_touchpad_event,
++    .sync  = virtio_touchpad_sync,
++};
++
++static void touchpad_axis(VirtIOInput *vinput, int axis, int max, int mm)
++{
++    virtio_input_config c = {
++        .select    = VIRTIO_INPUT_CFG_ABS_INFO,
++        .subsel    = axis,
++        .size      = sizeof(virtio_input_absinfo),
++        .u.abs.max = cpu_to_le32(max),
++        .u.abs.res = cpu_to_le32(mm ? max / mm : 0),
++    };
++
++    virtio_input_add_config(vinput, &c);
++}
++
++static struct virtio_input_config virtio_touchpad_config[] = {
++    {
++        .select    = VIRTIO_INPUT_CFG_ID_NAME,
++        .size      = sizeof(VIRTIO_ID_NAME_TOUCHPAD),
++        .u.string  = VIRTIO_ID_NAME_TOUCHPAD,
++    },{
++        .select    = VIRTIO_INPUT_CFG_ID_DEVIDS,
++        .size      = sizeof(struct virtio_input_devids),
++        .u.ids     = {
++            .bustype = const_le16(BUS_VIRTUAL),
++            .vendor  = const_le16(0x0627), /* same we use for usb hid devices */
++            .product = const_le16(0x0004),
++            .version = const_le16(0x0001),
++        },
++    },
++    { /* end of list */ },
++};
++
++static void virtio_touchpad_init(Object *obj)
++{
++    static const unsigned short keys[] = {
++        BTN_LEFT, BTN_TOUCH, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP,
++        BTN_TOOL_TRIPLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP,
++    };
++    static const unsigned short axes[] = {
++        ABS_X, ABS_Y, ABS_PRESSURE, ABS_MT_SLOT, ABS_MT_TRACKING_ID,
++        ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_PRESSURE,
++    };
++    VirtIOInput *vinput = VIRTIO_INPUT(obj);
++    /* INPUT_PROP_POINTER is 0, which virtio_input_extend_config() skips. */
++    virtio_input_config props = {
++        .select      = VIRTIO_INPUT_CFG_PROP_BITS,
++        .size        = 1,
++        .u.bitmap[0] = 1 << INPUT_PROP_POINTER | 1 << INPUT_PROP_BUTTONPAD,
++    };
++    virtio_input_config abs = {
++        .select      = VIRTIO_INPUT_CFG_EV_BITS,
++        .subsel      = EV_ABS,
++    };
++
++    VIRTIO_INPUT_HID(obj)->handler = &virtio_touchpad_handler;
++    virtio_input_init_config(vinput, virtio_touchpad_config);
++    virtio_input_add_config(vinput, &props);
++    virtio_input_extend_config(vinput, keys, ARRAY_SIZE(keys),
++                               VIRTIO_INPUT_CFG_EV_BITS, EV_KEY);
++    /* virtio_input_extend_config() would skip ABS_X as well. */
++    for (int i = 0; i < ARRAY_SIZE(axes); i++) {
++        abs.u.bitmap[axes[i] / 8] |= 1 << (axes[i] % 8);
++        abs.size = MAX(abs.size, axes[i] / 8 + 1);
++    }
++    virtio_input_add_config(vinput, &abs);
++    touchpad_axis(vinput, ABS_X, INPUT_EVENT_ABS_MAX, TOUCHPAD_WIDTH_MM);
++    touchpad_axis(vinput, ABS_Y, INPUT_EVENT_ABS_MAX, TOUCHPAD_HEIGHT_MM);
++    touchpad_axis(vinput, ABS_PRESSURE, 255, 0);
++    touchpad_axis(vinput, ABS_MT_SLOT, VIRTIO_TOUCHPAD_SLOTS - 1, 0);
++    touchpad_axis(vinput, ABS_MT_TRACKING_ID, 0xffff, 0);
++    touchpad_axis(vinput, ABS_MT_POSITION_X, INPUT_EVENT_ABS_MAX, TOUCHPAD_WIDTH_MM);
++    touchpad_axis(vinput, ABS_MT_POSITION_Y, INPUT_EVENT_ABS_MAX, TOUCHPAD_HEIGHT_MM);
++    touchpad_axis(vinput, ABS_MT_PRESSURE, 255, 0);
++}
++
++static const TypeInfo virtio_touchpad_info = {
++    .name          = TYPE_VIRTIO_TOUCHPAD,
++    .parent        = TYPE_VIRTIO_INPUT_HID,
++    .instance_size = sizeof(VirtIOTouchpad),
++    .instance_init = virtio_touchpad_init,
++    .secure        = true,
++};
++
++/* ----------------------------------------------------------------- */
++
+ static void virtio_register_types(void)
+ {
+     type_register_static(&virtio_input_hid_info);
+@@ -542,6 +744,7 @@ static void virtio_register_types(void)
+     type_register_static(&virtio_mouse_info);
+     type_register_static(&virtio_tablet_info);
+     type_register_static(&virtio_multitouch_info);
++    type_register_static(&virtio_touchpad_info);
+ }
+ 
+ type_init(virtio_register_types)
+diff --git a/hw/virtio/virtio-input-pci.c b/hw/virtio/virtio-input-pci.c
+index cd35608..6b2766c 100644
+--- a/hw/virtio/virtio-input-pci.c
++++ b/hw/virtio/virtio-input-pci.c
+@@ -30,6 +30,7 @@ struct VirtIOInputPCI {
+ #define TYPE_VIRTIO_MOUSE_PCI      "virtio-mouse-pci"
+ #define TYPE_VIRTIO_TABLET_PCI     "virtio-tablet-pci"
+ #define TYPE_VIRTIO_MULTITOUCH_PCI "virtio-multitouch-pci"
++#define TYPE_VIRTIO_TOUCHPAD_PCI "virtio-touchpad-pci"
+ OBJECT_DECLARE_SIMPLE_TYPE(VirtIOInputHIDPCI, VIRTIO_INPUT_HID_PCI)
+ 
+ struct VirtIOInputHIDPCI {
+@@ -111,6 +112,20 @@ static void virtio_multitouch_initfn(Object *obj)
+                                 TYPE_VIRTIO_MULTITOUCH);
+ }
+ 
++/* Laid out like VirtIOInputHIDPCI, but with the touchpad's larger state */
++typedef struct VirtIOTouchpadPCI {
++    VirtIOPCIProxy parent_obj;
++    VirtIOTouchpad vdev;
++} VirtIOTouchpadPCI;
++
++static void virtio_touchpad_initfn(Object *obj)
++{
++    VirtIOTouchpadPCI *dev = (VirtIOTouchpadPCI *)obj;
++
++    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
++                                TYPE_VIRTIO_TOUCHPAD);
++}
++
+ static const TypeInfo virtio_input_pci_info = {
+     .name          = TYPE_VIRTIO_INPUT_PCI,
+     .parent        = TYPE_VIRTIO_PCI,
+@@ -156,6 +171,13 @@ static const VirtioPCIDeviceTypeInfo virtio_multitouch_pci_info = {
+     .instance_init = virtio_multitouch_initfn,
+ };
+ 
++static const VirtioPCIDeviceTypeInfo virtio_touchpad_pci_info = {
++    .generic_name  = TYPE_VIRTIO_TOUCHPAD_PCI,
++    .parent        = TYPE_VIRTIO_INPUT_HID_PCI,
++    .instance_size = sizeof(VirtIOTouchpadPCI),
++    .instance_init = virtio_touchpad_initfn,
++};
++
+ static void virtio_pci_input_register(void)
+ {
+     /* Base types: */
+@@ -167,6 +189,7 @@ static void virtio_pci_input_register(void)
+     virtio_pci_types_register(&virtio_mouse_pci_info);
+     virtio_pci_types_register(&virtio_tablet_pci_info);
+     virtio_pci_types_register(&virtio_multitouch_pci_info);
++    virtio_pci_types_register(&virtio_touchpad_pci_info);
+ }
+ 
+ type_init(virtio_pci_input_register)
+diff --git a/include/hw/virtio/virtio-input.h b/include/hw/virtio/virtio-input.h
+index 1e94f8a..9b1b59f 100644
+--- a/include/hw/virtio/virtio-input.h
++++ b/include/hw/virtio/virtio-input.h
+@@ -31,6 +31,8 @@ OBJECT_DECLARE_TYPE(VirtIOInput, VirtIOInputClass,
+ #define TYPE_VIRTIO_MOUSE      "virtio-mouse-device"
+ #define TYPE_VIRTIO_TABLET     "virtio-tablet-device"
+ #define TYPE_VIRTIO_MULTITOUCH "virtio-multitouch-device"
++#define TYPE_VIRTIO_TOUCHPAD "virtio-touchpad-device"
++OBJECT_DECLARE_SIMPLE_TYPE(VirtIOTouchpad, VIRTIO_TOUCHPAD)
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(VirtIOInputHID, VIRTIO_INPUT_HID)
+ #define VIRTIO_INPUT_HID_GET_PARENT_CLASS(obj) \
+@@ -91,6 +93,17 @@ struct VirtIOInputHID {
+     int                               ledstate;
+ };
+ 
++#define VIRTIO_TOUCHPAD_SLOTS 5
++
++struct VirtIOTouchpad {
++    VirtIOInputHID                    parent_obj;
++    struct {
++        bool                          down, changed;
++        int                           id, x, y;
++    } slot[VIRTIO_TOUCHPAD_SLOTS];
++    int                               fingers;
++};
++
+ struct VirtIOInputHost {
+     VirtIOInput                       parent_obj;
+     char                              *evdev;
+diff --git a/qapi/ui.json b/qapi/ui.json
+index 9e3e80a..fa25830 100644
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1394,6 +1394,18 @@
+ # @zoom-interpolation: Apply interpolation to smooth output when
+ #     zoom-to-fit is enabled.  Defaults to "off".  (Since 9.0)
+ #
++# @auto-release: With a relative mouse, grab it when it enters the
++#     window, and release it when the user keeps pushing the guest's
++#     cursor against an edge.  Needs a guest that uses a hardware
++#     cursor.  Defaults to "off".  (Since 11.2)
++#
++# @trackpad: Send gestures with two or more fingers on the Mac's
++#     trackpad to the guest's virtio-touchpad device instead of
++#     turning them into wheel events.  While the guest has the mouse,
++#     the Mac doesn't react to swipes with three or four fingers; its
++#     Dock hides and Command-Tab does nothing.  Defaults to "off".
++#     (Since 11.2)
++#
+ # Since: 7.0
+ ##
+ { 'struct': 'DisplayCocoa',
+@@ -1402,7 +1414,9 @@
+       '*full-grab': 'bool',
+       '*swap-opt-cmd': 'bool',
+       '*zoom-to-fit': 'bool',
+-      '*zoom-interpolation': 'bool'
++      '*zoom-interpolation': 'bool',
++      '*auto-release': 'bool',
++      '*trackpad': 'bool'
+   } }
+ 
+ ##
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 3b23dad..f293081 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2275,6 +2275,7 @@ DEF("display", HAS_ARG, QEMU_OPTION_display,
+     "-display cocoa[,full-grab=on|off][,swap-opt-cmd=on|off]\n"
+     "              [,show-cursor=on|off][,left-command-key=on|off]\n"
+     "              [,full-screen=on|off][,zoom-to-fit=on|off]\n"
++    "              [,auto-release=on|off][,trackpad=on|off]\n"
+ #endif
+ #if defined(CONFIG_OPENGL)
+     "-display egl-headless[,rendernode=<file>]\n"
+@@ -2405,6 +2406,15 @@ SRST
+         ``zoom-to-fit=on|off`` : Expand video output to the window size,
+                                  defaults to "off"
+ 
++        ``auto-release=on|off`` : With a relative mouse, grab it when it enters
++                                  the window and release it when you keep pushing
++                                  against an edge, defaults to "off"
++
++        ``trackpad=on|off`` : Send trackpad gestures with two or more fingers to
++                              the guest's virtio-touchpad device. While the
++                              guest has the mouse, the Mac's own swipes and
++                              Command-Tab are off. Defaults to "off"
++
+     ``egl-headless[,rendernode=<file>]``
+         Offload all OpenGL operations to a local DRI device. For any
+         graphical display, this display needs to be paired with either
+diff --git a/ui/cocoa-pointer.h b/ui/cocoa-pointer.h
+new file mode 100644
+index 0000000..11b0f6e
+--- /dev/null
++++ b/ui/cocoa-pointer.h
+@@ -0,0 +1,227 @@
++/*
++ * Pointer logic for the Cocoa display that doesn't need Cocoa: when to let a
++ * grabbed mouse out of the window, how to bring the guest's cursor to where
++ * the Mac's one came in, and which trackpad touches go to the guest.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef UI_COCOA_POINTER_H
++#define UI_COCOA_POINTER_H
++
++#include <math.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++/* ---- leaving: the user keeps pushing a cursor that is stuck at an edge ---- */
++
++#define EDGE_MARGIN   64    /* guest pixels: the image's corner isn't its tip */
++#define EDGE_PUSH     40.0  /* points to push before letting go */
++#define EDGE_TIME     0.08  /* seconds, so that a late position isn't "stuck" */
++
++typedef enum { EDGE_NONE, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, EDGE_BOTTOM } Edge;
++
++typedef struct {
++    Edge edge;
++    int at;                 /* the cursor's position along the edge's axis */
++    double pushed, since;
++} EdgeTracker;
++
++/* One mouse movement (dx, dy; down is positive) with the guest's cursor at x, y. */
++static inline Edge edge_push(EdgeTracker *t, double dx, double dy, int x, int y,
++                             int w, int h, bool can_leave, double now)
++{
++    Edge e = EDGE_NONE;
++    bool sideways = fabs(dx) >= fabs(dy);
++    double d = sideways ? dx : dy;
++    int at = sideways ? x : y, size = sideways ? w : h;
++
++    if (can_leave && d < 0 && at <= EDGE_MARGIN) {
++        e = sideways ? EDGE_LEFT : EDGE_TOP;
++    } else if (can_leave && d > 0 && at >= size - 1 - EDGE_MARGIN) {
++        e = sideways ? EDGE_RIGHT : EDGE_BOTTOM;
++    }
++    if (e != t->edge || at != t->at || e == EDGE_NONE) {
++        *t = (EdgeTracker) { .edge = e, .at = at, .since = now };
++    }
++    if (e == EDGE_NONE) {
++        return EDGE_NONE;
++    }
++    t->pushed += fabs(d);
++    if (t->pushed < EDGE_PUSH || now - t->since < EDGE_TIME) {
++        return EDGE_NONE;
++    }
++    *t = (EdgeTracker) { 0 };
++    return e;
++}
++
++/* ---- entering: steer the guest's cursor to a point with relative moves ---- */
++
++#define STEER_CLOSE   3     /* guest pixels */
++#define STEER_TIME    0.4   /* seconds until giving up */
++
++typedef struct {
++    bool on;
++    double x, y, until;
++    int seen_x, seen_y;     /* the position the last move was based on */
++    double gain;            /* mouse units per guest pixel */
++    int sent_x, sent_y;
++} Steer;
++
++static inline void steer_start(Steer *s, double x, double y, double now)
++{
++    *s = (Steer) { .on = true, .x = x, .y = y, .until = now + STEER_TIME,
++                   .seen_x = INT32_MIN, .gain = 0.5 };
++}
++
++/*
++ * Called for every new position of the guest's cursor. Returns true with a
++ * move to send. The guest accelerates the mouse in its own way, so learn from
++ * what the last move did.
++ */
++static inline bool steer_next(Steer *s, int x, int y, double now,
++                              int *dx, int *dy)
++{
++    double ex = s->x - x, ey = s->y - y;
++
++    if (!s->on) {
++        return false;
++    }
++    if (now > s->until || (fabs(ex) <= STEER_CLOSE && fabs(ey) <= STEER_CLOSE)) {
++        s->on = false;
++        return false;
++    }
++    if (s->seen_x != INT32_MIN) {
++        double sent = hypot(s->sent_x, s->sent_y);
++        double moved = hypot(x - s->seen_x, y - s->seen_y);
++        if (sent > 0 && moved > 0) {
++            s->gain = fmin(fmax(0.8 * sent / moved, 0.05), 2.0);
++        }
++    }
++    *dx = lround(ex * s->gain);
++    *dy = lround(ey * s->gain);
++    if (!*dx && !*dy) {
++        *dx = fabs(ex) > STEER_CLOSE ? (ex > 0 ? 1 : -1) : 0;
++        *dy = fabs(ey) > STEER_CLOSE ? (ey > 0 ? 1 : -1) : 0;
++    }
++    s->seen_x = x; s->seen_y = y; s->sent_x = *dx; s->sent_y = *dy;
++    return true;
++}
++
++/* ---- the trackpad ---- */
++
++#define PAD_SLOTS     5
++#define PAD_START     0.012 /* of the trackpad's width: about 1.5 mm */
++
++typedef struct { uintptr_t id; float x, y; } PadTouch;      /* 0..1, y down */
++
++typedef struct {
++    bool sending;           /* the guest has the fingers */
++    int count;
++    PadTouch start[PAD_SLOTS];
++    struct { uintptr_t id; bool down; } slot[PAD_SLOTS];
++} Pad;
++
++typedef enum { PAD_DOWN, PAD_MOVE, PAD_UP } PadAction;
++typedef void PadEmit(void *opaque, PadAction action, int slot, float x, float y);
++
++/*
++ * All fingers on the trackpad, on every change. One finger is the Mac's
++ * pointer. Two or more go to the guest once they move, so that a two-finger
++ * tap stays the Mac's right click and isn't also the guest's.
++ * Returns true if the guest should be told that the event is complete.
++ */
++static inline bool pad_update(Pad *p, const PadTouch *t, int n,
++                              PadEmit *emit, void *opaque)
++{
++    bool any = false;
++
++    if (n > PAD_SLOTS) {
++        n = PAD_SLOTS;
++    }
++    if (n < 2) {
++        /* The last finger mustn't move the guest's cursor as well: lift it. */
++        for (int s = 0; s < PAD_SLOTS; s++) {
++            if (p->slot[s].down) {
++                emit(opaque, PAD_UP, s, 0, 0);
++                any = true;
++            }
++        }
++        *p = (Pad) { 0 };
++        return any;
++    }
++    if (!p->sending) {
++        bool moved = false;
++        if (n != p->count) {
++            /* another finger: start measuring again */
++            memcpy(p->start, t, n * sizeof(*t));
++            p->count = n;
++            return false;
++        }
++        for (int i = 0; i < n; i++) {
++            for (int j = 0; j < n; j++) {
++                if (p->start[j].id == t[i].id &&
++                    hypotf(t[i].x - p->start[j].x, t[i].y - p->start[j].y) > PAD_START) {
++                    moved = true;
++                }
++            }
++        }
++        if (!moved) {
++            return false;
++        }
++        p->sending = true;
++    }
++    for (int s = 0; s < PAD_SLOTS; s++) {
++        bool here = false;
++        for (int i = 0; i < n; i++) {
++            here |= p->slot[s].down && p->slot[s].id == t[i].id;
++        }
++        if (p->slot[s].down && !here) {
++            emit(opaque, PAD_UP, s, 0, 0);
++            p->slot[s].down = false;
++        }
++    }
++    for (int i = 0; i < n; i++) {
++        int s, gap = -1;
++        for (s = 0; s < PAD_SLOTS; s++) {
++            if (p->slot[s].down && p->slot[s].id == t[i].id) {
++                break;
++            }
++            if (!p->slot[s].down && gap < 0) {
++                gap = s;
++            }
++        }
++        if (s == PAD_SLOTS) {
++            s = gap;
++            p->slot[s].id = t[i].id;
++            p->slot[s].down = true;
++            emit(opaque, PAD_DOWN, s, t[i].x, t[i].y);
++        } else {
++            emit(opaque, PAD_MOVE, s, t[i].x, t[i].y);
++        }
++    }
++    return true;
++}
++
++#ifdef __OBJC__
++/*
++ * The Mac's three- and four-finger swipes (Mission Control, Spaces) reach the Dock even while a
++ * window gets the touches. macOS drops them while the app in front has switched process switching
++ * off, which needs no permission but does need the Dock out of the way.
++ */
++static inline NSApplicationPresentationOptions
++capture_options(NSApplicationPresentationOptions now, bool hold)
++{
++    now &= ~(NSApplicationPresentationAutoHideDock |
++             NSApplicationPresentationDisableProcessSwitching);
++    if (hold) {
++        now |= NSApplicationPresentationDisableProcessSwitching;
++        if (!(now & NSApplicationPresentationHideDock)) {
++            now |= NSApplicationPresentationAutoHideDock;
++        }
++    }
++    return now;
++}
++#endif
++
++#endif
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 6fafefa..e182886 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -34,6 +34,7 @@
+ #include "qemu-main.h"
+ #include "standard-headers/linux/input-event-codes.h"
+ #include "ui/clipboard.h"
++#include "cocoa-pointer.h"
+ #include "ui/console.h"
+ #include "ui/input.h"
+ #include "ui/kbd-state.h"
+@@ -94,6 +95,8 @@
+ static DisplaySurface *surface;
+ static QKbdState *kbd;
+ static int cursor_hide = 1;
++static bool auto_release;
++static bool trackpad;
+ static int left_command_key_enabled = 1;
+ static bool swap_opt_cmd;
+ 
+@@ -291,6 +294,12 @@ @interface QemuCocoaView : NSView
+     int mouseX;
+     int mouseY;
+     bool mouseOn;
++    EdgeTracker edge;
++    Steer steer;
++    Pad pad;
++    int fingers;
++    int trackingId;
++    bool padScroll;
+ }
+ 
+ #ifdef CONFIG_OPENGL
+@@ -301,6 +310,7 @@ @interface QemuCocoaView : NSView
+ 
+ - (void) grabMouse;
+ - (void) ungrabMouse;
++- (void) holdSwipes:(bool)hold;
+ - (void) setFullGrab:(id)sender;
+ - (void) handleMonitorInput:(NSEvent *)event;
+ - (bool) handleEvent:(NSEvent *)event;
+@@ -363,6 +373,7 @@ - (id)initWithFrame:(NSRect)frameRect
+                                         userInfo:nil];
+ 
+         [self addTrackingArea:trackingArea];
++        [self setAllowedTouchTypes:NSTouchTypeMaskIndirect];
+         [trackingArea release];
+         screen.width = frameRect.size.width;
+         screen.height = frameRect.size.height;
+@@ -505,6 +516,9 @@ - (void)setMouseX:(int)x y:(int)y on:(bool)on
+     mouseY = y;
+     mouseOn = on;
+     [self updateCursorLayout];
++    if (on) {
++        [self steer];
++    }
+ }
+ 
+ - (void)setCursor:(QEMUCursor *)given_cursor
+@@ -1123,6 +1137,14 @@ - (bool) handleEventLocked:(NSEvent *)event
+              * This is in-line with standard Mac OS X UI behaviour.
+              */
+ 
++            /* The guest gets the fingers themselves, and adds its own momentum. */
++            if ([event phase] & (NSEventPhaseMayBegin | NSEventPhaseBegan)) {
++                padScroll = trackpad && isMouseGrabbed && fingers >= 2;
++            }
++            if (padScroll && ([event phase] || [event momentumPhase])) {
++                return true;
++            }
++
+             /* Determine if this is a scroll up or scroll down event */
+             if ([event deltaY] != 0) {
+                 button = ([event deltaY] > 0) ?
+@@ -1176,6 +1198,11 @@ - (void) handleMouseEvent:(NSEvent *)event
+             /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
+             qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * d, 0, screen.width);
+             qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * d, 0, screen.height);
++        } else if (steer.on) {
++            /* The cursor is still on its way to where the Mac's came in. */
++            CGFloat d = (CGFloat)screen.width / [self frame].size.width;
++            steer.x = fmin(fmax(steer.x + [event deltaX] * d, 0), screen.width - 1);
++            steer.y = fmin(fmax(steer.y + [event deltaY] * d, 0), screen.height - 1);
+         } else {
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
+@@ -1183,8 +1210,115 @@ - (void) handleMouseEvent:(NSEvent *)event
+ 
+         qemu_input_event_sync();
+     });
++
++    if (auto_release && !isAbsoluteEnabled && !steer.on) {
++        /* Not while dragging, in a game (no cursor), or in full screen. */
++        bool can_leave = mouseOn && ![NSEvent pressedMouseButtons] &&
++            !([[self window] styleMask] & NSWindowStyleMaskFullScreen);
++        Edge e = edge_push(&edge, [event deltaX], [event deltaY], mouseX, mouseY,
++                           screen.width, screen.height, can_leave,
++                           [event timestamp]);
++        if (e != EDGE_NONE) {
++            [self leaveAt:e];
++        }
++    }
+ }
+ 
++/* Lets the mouse go and puts the Mac's cursor just outside, next to the guest's. */
++- (void) leaveAt:(Edge)e
++{
++    CGFloat d = [self bounds].size.width / screen.width;
++    NSPoint p = NSMakePoint(mouseX * d, [self bounds].size.height - mouseY * d);
++    bool outside = false;
++
++    p.x = fmin(fmax(p.x, 1), [self bounds].size.width - 1);
++    p.y = fmin(fmax(p.y, 1), [self bounds].size.height - 1);
++    p.x = e == EDGE_LEFT ? -3 : e == EDGE_RIGHT ? [self bounds].size.width + 3 : p.x;
++    p.y = e == EDGE_BOTTOM ? -3 : e == EDGE_TOP ? [self bounds].size.height + 3 : p.y;
++    p = [[self window] convertPointToScreen:[self convertPoint:p toView:nil]];
++    for (NSScreen *s in [NSScreen screens]) {
++        outside |= NSPointInRect(p, [s frame]);
++    }
++    if (!outside) {
++        return;     /* the window's edge is the Mac's: nowhere to go */
++    }
++    /* Quartz measures from the top of the first screen. */
++    CGWarpMouseCursorPosition(CGPointMake(p.x, NSMaxY([[NSScreen screens][0] frame]) - p.y));
++    [self ungrabMouse];
++}
++
++/* One step towards where the Mac's cursor came in; every new position calls this again. */
++- (void) steer
++{
++    bool steering = steer.on && isMouseGrabbed;
++    int dx, dy;
++
++    steer.on = steering;
++    if (!steer_next(&steer, mouseX, mouseY, [[NSProcessInfo processInfo] systemUptime], &dx, &dy)) {
++        if (steering && !mouseOn) {
++            /* No cursor, such as while booting: there would be no way out. */
++            [self ungrabMouse];
++        }
++        return;
++    }
++    with_bql(^{
++        qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, dx);
++        qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, dy);
++        qemu_input_event_sync();
++    });
++    /* The guest doesn't answer if its cursor couldn't move. */
++    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(steer) object:nil];
++    [self performSelector:@selector(steer) withObject:nil afterDelay:0.06];
++}
++
++static void pad_emit(void *opaque, PadAction action, int slot, float x, float y)
++{
++    int *tracking_id = opaque;
++
++    if (action == PAD_UP) {
++        qemu_input_queue_mtt(dcl.con, INPUT_MULTI_TOUCH_TYPE_END, slot, -1);
++        return;
++    }
++    if (action == PAD_DOWN) {
++        *tracking_id = (*tracking_id + 1) & 0x7fff;
++        qemu_input_queue_mtt(dcl.con, INPUT_MULTI_TOUCH_TYPE_BEGIN, slot, *tracking_id);
++    }
++    qemu_input_queue_mtt_abs(dcl.con, INPUT_AXIS_X, x * 32767, 0, 32767, slot, *tracking_id);
++    qemu_input_queue_mtt_abs(dcl.con, INPUT_AXIS_Y, y * 32767, 0, 32767, slot, *tracking_id);
++}
++
++- (void) sendTouches:(const PadTouch *)touches count:(int)n
++{
++    fingers = n;
++    if (!trackpad) {
++        return;
++    }
++    with_bql(^{
++        if (pad_update(&pad, touches, isMouseGrabbed ? n : 0, pad_emit, &trackingId)) {
++            qemu_input_event_sync();
++        }
++    });
++}
++
++- (void) handleTouches:(NSEvent *)event
++{
++    PadTouch t[PAD_SLOTS];
++    int n = 0;
++
++    for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseTouching inView:self]) {
++        if (n < PAD_SLOTS && ![touch isResting]) {
++            NSPoint p = [touch normalizedPosition];
++            t[n++] = (PadTouch) { [(NSObject *)[touch identity] hash], p.x, 1 - p.y };
++        }
++    }
++    [self sendTouches:t count:n];
++}
++
++- (void) touchesBeganWithEvent:(NSEvent *)event { [self handleTouches:event]; }
++- (void) touchesMovedWithEvent:(NSEvent *)event { [self handleTouches:event]; }
++- (void) touchesEndedWithEvent:(NSEvent *)event { [self handleTouches:event]; }
++- (void) touchesCancelledWithEvent:(NSEvent *)event { [self sendTouches:NULL count:0]; }
++
+ - (void) mouseExited:(NSEvent *)event
+ {
+     if (isAbsoluteEnabled && isMouseGrabbed) {
+@@ -1196,9 +1330,34 @@ - (void) mouseEntered:(NSEvent *)event
+ {
+     if (isAbsoluteEnabled && !isMouseGrabbed) {
+         [self grabMouse];
++    } else if (auto_release && !isMouseGrabbed && ![NSEvent pressedMouseButtons]) {
++        [self grabMouseAt:event];
++    }
++}
++
++/* While the guest has the trackpad, the Mac leaves its swipes alone. */
++- (void) holdSwipes:(bool)hold
++{
++    NSApplicationPresentationOptions now = [NSApp presentationOptions];
++    NSApplicationPresentationOptions want = capture_options(now, hold && trackpad);
++
++    if (trackpad && want != now) {
++        [NSApp setPresentationOptions:want];
+     }
+ }
+ 
++/* Grabs the mouse and brings the guest's cursor to where the Mac's is. */
++- (void) grabMouseAt:(NSEvent *)event
++{
++    CGFloat d = (CGFloat)screen.width / [self bounds].size.width;
++    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++
++    [self grabMouse];
++    steer_start(&steer, p.x * d, screen.height - p.y * d,
++                [[NSProcessInfo processInfo] systemUptime]);
++    [self steer];
++}
++
+ - (void) mouseMoved:(NSEvent *)event
+ {
+     [self handleMouseEvent:event];
+@@ -1236,7 +1395,9 @@ - (void) otherMouseDragged:(NSEvent *)event
+ 
+ - (void) mouseUp:(NSEvent *)event
+ {
+-    if (!isMouseGrabbed) {
++    if (!isMouseGrabbed && auto_release && !isAbsoluteEnabled) {
++        [self grabMouseAt:event];
++    } else if (!isMouseGrabbed) {
+         [self grabMouse];
+     }
+ 
+@@ -1257,12 +1418,19 @@ - (void) grabMouse
+ {
+     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
+ 
+-    if (qemu_name)
++    if (isMouseGrabbed) {
++        return;     /* hiding the cursor twice would keep it hidden */
++    }
++    edge = (EdgeTracker) { 0 };
++    if (auto_release) {
++        [[self window] setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
++    } else if (qemu_name)
+         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+     else
+         [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
+     [self hideCursor];
+     CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
++    [self holdSwipes:true];
+     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
+ }
+ 
+@@ -1276,7 +1444,10 @@ - (void) ungrabMouse
+         [[self window] setTitle:@"QEMU"];
+     [self unhideCursor];
+     CGAssociateMouseAndMouseCursorPosition(TRUE);
++    [self holdSwipes:false];
+     isMouseGrabbed = FALSE;
++    steer.on = false;
++    [self sendTouches:NULL count:0];
+     [self raiseAllButtons];
+ }
+ 
+@@ -1578,6 +1749,7 @@ - (void)windowDidChangeScreen:(NSNotification *)notification
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification
+ {
+     [cocoaView grabMouse];
++    [cocoaView holdSwipes:true];    /* AppKit has just set its own options */
+ }
+ 
+ - (void)windowDidExitFullScreen:(NSNotification *)notification
+@@ -2654,6 +2826,8 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+ 
+     zoom_interpolation = opts->u.cocoa.has_zoom_interpolation &&
+                          opts->u.cocoa.zoom_interpolation;
++    auto_release = opts->u.cocoa.has_auto_release && opts->u.cocoa.auto_release;
++    trackpad = opts->u.cocoa.has_trackpad && opts->u.cocoa.trackpad;
+ 
+     create_initial_menus();
+     /*

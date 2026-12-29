@@ -27,9 +27,9 @@
 
 enum { CMD_INIT = 2, CMD_SET_DATAFD = 0x10 };                      /* QEMU's backends/tpm/tpm_ioctl.h */
 enum { ST_NO_SESSIONS = 0x8001, ST_SESSIONS = 0x8002, RH_PLATFORM = 0x4000000c, RS_PW = 0x40000009, ALG_SHA256 = 0xb };
-enum { CC_HierarchyControl = 0x121, CC_NV_DefineSpace = 0x12a, CC_NV_Write = 0x137, CC_NV_WriteLock = 0x138, CC_Startup = 0x144,
+enum { CC_HierarchyControl = 0x121, CC_Clear = 0x126, CC_ClearControl = 0x127, CC_NV_DefineSpace = 0x12a, CC_NV_Write = 0x137, CC_NV_WriteLock = 0x138, CC_Startup = 0x144,
        CC_GetCapability = 0x17a, CC_PCR_Read = 0x17e, CC_PCR_Extend = 0x182, CC_Vendor = 0x20000000, CC_SetLocality = 0x20001000 };
-enum { RC_COMMAND_SIZE = 0x142, RC_NV_DEFINED = 0x14c, PINWEAVER = 37, HDR = 10, MAX = 4096 };
+enum { RC_FAILURE = 0x101, RC_COMMAND_SIZE = 0x142, RC_NV_DEFINED = 0x14c, PINWEAVER = 37, CLEAR = 0x434c, HDR = 10, MAX = 4096 };
 enum { CAP_TPM_PROPERTIES = 6, PT_MANUFACTURER = 0x105, SIMULATOR = 0x53494d55 /* SIMU */ };
 #define FW_INDEX 0x1001007u     /* the firmware's anti-rollback version */
 /* PPWRITE, WRITE_STCLEAR, PPREAD, AUTHREAD, PLATFORMCREATE */
@@ -115,6 +115,14 @@ static void firmware(void)
 
     struct msg m = begin(ST_NO_SESSIONS, CC_Startup);
     m16(&m, 0); run(&m, "Startup", 0);
+    if (pw_host_clear_requested()) {              /* as Chromebook firmware does for clear_tpm_owner_request */
+        m = begin(ST_SESSIONS, CC_ClearControl);
+        m32(&m, RH_PLATFORM); empty_password(&m); m8(&m, 0); run(&m, "ClearControl", 0);
+        m = begin(ST_SESSIONS, CC_Clear);
+        m32(&m, RH_PLATFORM); empty_password(&m); run(&m, "Clear", 0);
+        if (pw_host_request_clear(0)) die("can't finish clearing the TPM");
+        fprintf(stderr, "cros-tpm: cleared, as the OS asked\n");
+    }
     SHA1(mode, sizeof(mode), sha1);
     extend(0, sha1, sizeof(sha1));
     extend(1, "PCR1", 4);
@@ -201,6 +209,8 @@ static int guest_command(void)
     have = 0;
     uint32_t code = get32(buf + 6);
     if (code == CC_Vendor && size >= HDR + 2 && get16(buf + HDR) == PINWEAVER) return pinweaver(buf + HDR + 2, size - HDR - 2);
+    /* guest/reset/clobber-state sends this before a reset. Real hardware has crossystem clear_tpm_owner_request=1. */
+    if (code == CC_Vendor && size == HDR + 2 && get16(buf + HDR) == CLEAR) return reply(pw_host_request_clear(1) ? RC_FAILURE : 0, NULL, 0);
     if (code == CC_SetLocality) return reply(0, NULL, 0);
     /* With a session the answer is authenticated and can't be changed. */
     if (code == CC_GetCapability && get16(buf) == ST_NO_SESSIONS) return get_capability(buf, size);

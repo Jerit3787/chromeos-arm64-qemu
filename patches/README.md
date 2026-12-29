@@ -6,6 +6,7 @@
 | `qemu-11.2.0-utm-display-port.patch` | QEMU 11.2.0 |
 | `qemu-11.2.0-chromeos-hwid.patch` | the same, after the display patch |
 | `qemu-11.2.0-battery-video.patch` | the same, after the hardware ID patch |
+| `qemu-11.2.0-touchpad-auto-release.patch` | the same, after the battery and video patch |
 | `virglrenderer-split-yuv.patch` | utmapp/virglrenderer `macos-next` at `dd0652b`; includes `virglrenderer-metal-es30-msaa.patch` |
 | `linux-6.6-kvm-huge-pfnmap.patch`, `linux-6.6-kvm-scattered-pfnmap.patch`, `linux-6.6-udmabuf-keep-memfd.patch`, `linux-6.6-goldfish-battery-charge-now.patch` | ChromiumOS kernel 6.6, `release-R158-16868.B-chromeos-6.6` at `a904fa39a73f` |
 | `mesa-25.2.8-venus-moltenvk.patch` | Mesa 25.2.8 |

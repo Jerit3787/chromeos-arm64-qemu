@@ -1,0 +1,18 @@
+#!/bin/sh
+# Installed as /sbin/clobber-state, with ChromeOS's own one as /sbin/clobber-state.real.
+# A reset must also clear the TPM. Chromebook firmware does that when it sees crossystem's clear_tpm_owner_request; a VM has
+# no such firmware, so ask the TPM helper (tpm/cros-tpm) to do it at the restart that ends the reset. Without this the
+# welcome screen looks fine, but the old owner's password is gone and nobody can sign in.
+case " $* " in
+  *" --help "*) echo "This would erase the VM. ChromeOS runs it during a reset." >&2; exit 2 ;;
+esac
+# In a subshell, so that nothing here can keep the reset itself from running.
+(
+  [ -c /dev/tpm0 ] || { echo "clobber-state: no TPM to clear" >/dev/kmsg; exit; }
+  exec 3<>/dev/tpm0
+  printf '\200\001\000\000\000\014\040\000\000\000\103\114' >&3
+  a=$(head -c 10 <&3 | od -An -tx1 | tr -d ' \n')
+  [ "$a" = 80010000000a00000000 ] && echo "clobber-state: the TPM will be cleared" >/dev/kmsg ||
+    echo "clobber-state: the TPM refused to be cleared: $a" >/dev/kmsg
+)
+exec /sbin/clobber-state.real "$@"

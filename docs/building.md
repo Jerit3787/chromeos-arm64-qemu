@@ -31,7 +31,7 @@ libraries.
 ## QEMU
 
 Source: [Jerit3787/qemu](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), branch `utm-cocoa-egl-11.2.0`, or
-upstream 11.2.0 plus the three patches.
+upstream 11.2.0 plus the four patches.
 
 ```bash
 mkdir build && cd build
@@ -115,6 +115,42 @@ minigbm is patched as a binary, taken from your own image. The script stops if i
 ```bash
 python3 guest/minigbm/patch.py libminigbm.so.1.0.0 patched.so
 ```
+
+## The driver pack
+
+`tools/setup.py` and the app put one folder, `work/guest-pack`, into ChromeOS. `guest/pack.json` lists what is in it. Collect the programs in a folder
+such as `work/guest-bin`:
+
+| In `work/guest-bin` | From |
+|---|---|
+| `libvda.so`, `mac-videod`, `vm-reserve-memory`, `libvulkan_virtio.so` | "Guest programs" above; strip the Venus driver |
+| `modules/` | The kernel's `lib/modules/6.6.147-thp`, after `depmod` as described above |
+| `wrappers/virgl_render_server`, `wrappers/arc-prepare-host-generated-dir` | `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o OUT main.go` in the folders in `guest/wrappers` |
+| `libminigbm.so`, and in `mesa/` `libEGL.so.1.4.0`, `libGLESv2.so.2.1.0`, `libglapi.so.0.0.0`, `virtio_gpu_dri.so` | `tools/collect_libs.py`, see below |
+| In `mesa/`: `libxshmfence.so.1.0.0`, `libedit.so.2.0.72`, `libffi.so.8.1.4`, `libstdc++.so.6.0.33` | Ubuntu 24.04 arm64: `libxshmfence1`, `libedit2`, `libffi8`, `libstdc++6`. Only the first is needed by the files above; the others are left from Lavapipe |
+
+Chrome's OpenGL files come from an R129 `arm64-generic` ChromiumOS VM image (`gs://chromiumos-image-archive/arm64-generic-vm-public/`), and minigbm from
+the ChromeOS image that `guest/source.json` names. Unpack both, then:
+
+```bash
+brew install e2fsprogs
+tools/collect_libs.py chromeos_16868.39.0_rauru_recovery_*.bin chromiumos_test_image.bin work/guest-bin
+tools/make_pack.sh work/guest-pack work/guest-bin
+```
+
+After changing anything in the pack, make it again. The app sees that it differs and updates ChromeOS before the next start. Accounts and files are on
+another partition and stay as they are.
+
+This list was put together from the tested pack. Building a whole pack from nothing by following it hasn't been tried.
+
+## The app
+
+```bash
+app/build.sh
+```
+
+This makes `ChromeOS VM.app` in the project's folder. It needs Xcode's command line tools and is signed only for your own Mac. The programs from
+Homebrew that it needs are listed in `tools/setup.py`; it says so if one is missing.
 
 # The older setup
 

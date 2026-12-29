@@ -53,6 +53,14 @@ int pw_host_open(int state_dirfd)
     return save("device-key", device_key, sizeof(device_key));
 }
 
+/* Kept in a file: the VM can be stopped between the request and the next power-on. */
+int pw_host_clear_requested(void) { return faccessat(dir, "clear-request", F_OK, 0) == 0; }
+int pw_host_request_clear(int wanted)
+{
+    if (wanted) return save("clear-request", "", 0);
+    return unlinkat(dir, "clear-request", 0) && errno != ENOENT ? -1 : 0;
+}
+
 void pw_host_power_on(void) { power_on = now(); }
 
 uint64_t pinweaver_eal_seconds_since_boot(void) { return now() - power_on; }
