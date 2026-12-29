@@ -229,6 +229,14 @@ With a game running, the processors spent 21–30% of their time waiting for it.
 
 The game went from 33–38 to 47–48 pictures a second. Part of that may be the game settling after its start: one short sample just before the second fix also had 49.
 
+### Android's permission popups were invisible
+
+Android draws these popups with the CPU into memory that it shares with ChromeOS. A Chromebook's GPU reads that memory itself. Here the texture is on the
+Mac, and nothing told the Mac to update it, so an app only became dark and seemed stuck.
+
+**Fix:** virglrenderer updates such a texture from the guest's memory just before it is read, unless the GPU drew into it or the guest already sent it
+(`virglrenderer-refresh-from-guest.patch`). The guest needs no change.
+
 ## IPv6 connections hung
 
 QEMU's network offered the VM IPv6 although the Mac's own connection had none, so an IPv6 connection hung until its timeout instead of failing at once. `start-rauru.sh` turns it off

@@ -6,6 +6,8 @@
 | `virtio-gpu/test_scanout.py` | Mac | Scanout formats, sub-rectangles, scaling and disabling; opens windows and needs Screen Recording permission |
 | `virtio-gpu/upload-pieces.sh` | Mac | Pictures sent to virglrenderer arrive unchanged, in many formats, sizes and pieces, also when the GPU is still using the previous one; `-speed` measures |
 | `virtio-gpu/upload-guest.c` | The guest | The same from inside ChromeOS |
+| `virtio-gpu/unsent.c` | Mac | Pictures in shared memory that the guest never sent are shown, and what the GPU drew is kept: `TEST=unsent` before `upload-pieces.sh` |
+| `virtio-gpu/unsent-guest.c` | The guest | The same with ChromeOS's own minigbm and OpenGL |
 | `qemu/notify-lock.py` | Mac | The VM's processors don't wait for QEMU's lock when they notify a device or switch to a VM of their own |
 | `app/test_setup.py`, `app/test_guest_update.py` | Mac | Making a disk, and adding drivers to an image or undoing it; with small made-up images. Need `e2fsprogs` |
 | `input/test-cocoa-pointer.c` | Mac | When the window lets the mouse go, and which touches are gestures |
