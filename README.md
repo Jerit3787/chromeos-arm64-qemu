@@ -8,7 +8,8 @@ This is an experiment, not a product. It is not affiliated with Google, and **no
 ## What works
 
 Tested on one machine: Apple M4, 16 GB RAM, macOS 27, with ChromeOS R158 for the board `rauru` (MT8196), kernel 6.6 and QEMU 11.2.0. Android draws on
-the Mac's GPU.
+the Mac's GPU. The R160 beta (16905.10.0) also ran with these drivers and this kernel in a short test of a new installation: Android with a game, Linux,
+sound and video. R158 is still the version to use; updating an existing installation to R160 is untested.
 
 | | |
 |---|---|

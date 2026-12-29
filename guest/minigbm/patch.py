@@ -63,10 +63,22 @@ NEW = (0x528000c8, 0x6a24011f, 0x54000061, 0xaa1f03e0, 0xd65f03c0, 0xa9bc7bfd, 0
        0x52800501, 0x94002054, 0xb4000320, 0xf9000016, 0xb9001014, 0x52872729, 0x72a6e729, 0x528acb2a, 0x72a6462a,
        0x6b0a029f, 0x1a940123, 0xaa0003f4, 0xf94002c0, 0x2a1503e1, 0x2a1303e2, 0xaa1703e4, 0x940002b4, 0xaa0003e8,
        0xaa1403e0, 0xf9000688, 0xb50000e8, 0x9400203c, 0xaa1f03e0, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f)
-old, new = struct.pack("<54I", *OLD), struct.pack("<54I", *NEW)
-first = old[:0x88] + struct.pack("<I", 0xd503201f) + old[0x8c:]   # as an earlier version of this script left it
-if new not in data:
-    if data.count(old) + data.count(first) != 1:
+def is_call(insn): return insn >> 26 == 0x25
+def target(insn, i): return i + ((insn & 0x3ffffff) ^ 0x2000000) - 0x2000000
+def places(code):
+    """Where the code is, and what its calls call: the functions around it move from version to version."""
+    n = next(i for i, x in enumerate(code) if is_call(x)); start = struct.pack(f"<{n}I", *code[:n]); at = data.find(start)
+    while at >= 0:
+        here = struct.unpack_from(f"<{len(code)}I", data, at) if at % 4 == 0 and at + 4 * len(code) <= len(data) else (); calls = {}
+        if here and all(calls.setdefault(target(x, i), target(y, i)) == target(y, i) if is_call(x) and is_call(y) else x == y for i, (x, y) in enumerate(zip(code, here))):
+            yield at, calls
+        at = data.find(start, at + 4)
+first = OLD[:34] + (0xd503201f,) + OLD[35:]                       # as an earlier version of this script left it
+if not list(places(NEW)):
+    found = list(places(OLD)) + list(places(first))
+    if len(found) != 1:
         sys.exit(f"{sys.argv[1]}: gbm_bo_create() isn't the one this was written for")
-    data = data.replace(old, new).replace(first, new)
+    (at, calls), = found
+    code = [0x94000000 | (calls[target(x, i)] - i) & 0x3ffffff if is_call(x) else x for i, x in enumerate(NEW)]
+    data = data[:at] + struct.pack(f"<{len(code)}I", *code) + data[at + 4 * len(code):]
 open(sys.argv[2], "wb").write(data)
