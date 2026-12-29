@@ -17,6 +17,8 @@
 | `input/fingers.py` | Mac, with a running VM | Moves made-up fingers on the VM's touchpad |
 | `../tpm/test-cros-tpm.py` | Mac | The TPM helper; `make -C tpm test` |
 | `kernel/udmabuf-unmap.c` | The guest | A dma-buf stays valid after its memfd is closed. On an unfixed kernel this triggers a kernel BUG report, so use a throwaway VM |
+| `kernel/cpu-speed.sh` | The guest | The processor's speed reaches ChromeOS, and nothing else changes because of it |
+| `kernel/kvm-cpufreq.c`, `kernel/android-kernel.sh` | The guest | Android's kernel can ask for the processor's speed. A bug here crashes ChromeOS as soon as Android starts, so use a throwaway VM |
 | `kernel/kvm-touch.c` | The guest | How long a KVM guest takes to touch a graphics buffer for the first time, and that it always gets the right pages; also that read-only memory stays read-only |
 | `venus/vkprobe.c`, `fence-fd.c`, `yuv-import.c`, `thread-exit.c` | The guest | The Venus driver: drawing, fences, video frames, unloading. `vkprobe` needs `vert.h` and `frag.h` as below |
 | `venus/shared-keep.c` | The guest | A shared picture that is never handed back, as with WebGL in Android, still gets every drawing |
@@ -53,7 +55,7 @@ The other two on the Mac:
 
 ```bash
 VIRGL_SRC=/path/to/virglrenderer tests/virtio-gpu/upload-pieces.sh "$PREFIX/include" work/rauru-vm/lib work/rauru-vm/lib/libvirglrenderer.1.dylib
-python3 tests/qemu/notify-lock.py work/rauru-vm/bin/qemu-system-aarch64 work/vmlinuz-r158-6.6.E     # needs zig
+python3 tests/qemu/notify-lock.py work/rauru-vm/bin/qemu-system-aarch64 work/vmlinuz-r158-6.6.G     # needs zig
 ```
 
 `VIRGL_SRC` is the source with its `build` folder.

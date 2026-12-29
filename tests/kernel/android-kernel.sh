@@ -1,0 +1,3 @@
+# Starts Android's own kernel with ChromeOS's crosvm, without a disk: it runs until it finds no root. Run it in ChromeOS as root, in a throwaway VM.
+cd /tmp; rm -f a.log; K=/opt/google/vms/android/vmlinux; (timeout 9 /usr/bin/crosvm --syslog-tag "VM(78)" run --cpus 4 --no-balloon --mem 768 --disable-sandbox --serial type=file,path=/tmp/a.log,hardware=serial,num=1,console=true,earlycon=true -p "panic=0 loglevel=8" $K > a.out 2>&1 < /dev/null)
+echo "Android's kernel: $(wc -l < a.log) lines"; grep -a -i -E "cpufreq|cpu_freq|Unable to mount root|not syncing" a.log | cut -c1-140 | head -6; [ -s a.log ] || tail -3 a.out

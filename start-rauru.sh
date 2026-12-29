@@ -7,7 +7,7 @@
 #   MOLTENVK=moltenvk-patched ./start-rauru.sh   MoltenVK with patches/moltenvk-b5680e3-missing-descriptor-set.patch
 set -euo pipefail
 cd -P "$(dirname "$0")"; R="$(pwd -P)"; V="${VM_FILES:-$R/work/rauru-vm}"
-IMAGE="${1:-images/chromeos.bin}"; NAME="${2:-chromeos}"; KERNEL="${KERNEL:-work/vmlinuz-r158-6.6.E}"; SSH_PORT="${SSH_PORT:-9555}"; QEMU="${QEMU:-$V/bin/qemu-system-aarch64}"
+IMAGE="${1:-images/chromeos.bin}"; NAME="${2:-chromeos}"; KERNEL="${KERNEL:-work/vmlinuz-r158-6.6.G}"; SSH_PORT="${SSH_PORT:-9555}"; QEMU="${QEMU:-$V/bin/qemu-system-aarch64}"
 for f in "$IMAGE" "$KERNEL" "$QEMU"; do [[ -e "$f" ]] || { echo "missing: $f" >&2; exit 1; }; done
 # Two VMs on one image would damage it.
 if P=$(lsof -t -- "$IMAGE" 2>/dev/null); then echo "$IMAGE is already in use (process $(echo $P)); the VM is probably running." >&2; exit 1; fi
@@ -33,6 +33,7 @@ fi
 
 # The mouse goes in and out of the window by itself, and two or more fingers on the trackpad reach ChromeOS's touchpad.
 INPUT=(); if grep -aq virtio-touchpad-pci "$QEMU"; then COCOA_EXTRA="${COCOA_EXTRA-,auto-release=on,trackpad=on}"; INPUT=(-device virtio-touchpad-pci); fi
+CPU_SPEED=(); if grep -aq "qemu,mac-cpu" "$QEMU"; then CPU_SPEED=(-device mac-cpu); fi  # the speed of the Mac's processor
 # "removable" keeps ChromeOS from updating itself, which would replace the drivers; add-ons still install.
 "$QEMU" -L "$V/share/qemu" -name "$NAME" \
   -M "virt,virtualization=on,x-chromeos-hwid=QEMU TEST 8335" -accel hvf,ipa-granule-size=0x1000 -cpu host,pauth=off \
@@ -41,7 +42,7 @@ INPUT=(); if grep -aq virtio-touchpad-pci "$QEMU"; then COCOA_EXTRA="${COCOA_EXT
   -device qemu-xhci -device usb-kbd -device usb-mouse ${INPUT[@]+"${INPUT[@]}"} \
   -device virtio-scsi-pci,id=scsi -device "scsi-hd,drive=hd,rotation_rate=1${DISK_EXTRA-,removable=on}" -drive "if=none,id=hd,file=$IMAGE,format=raw,cache=writeback" \
   -device virtio-net-pci,netdev=eth0 -netdev "user,id=eth0,ipv6=off,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device virtio-rng-pci \
-  -audiodev coreaudio,id=snd0 -device virtio-sound-pci,audiodev=snd0,streams=1 -device goldfish-battery,usable-percent=97 \
+  -audiodev coreaudio,id=snd0 -device virtio-sound-pci,audiodev=snd0,streams=1 -device goldfish-battery,usable-percent=97 ${CPU_SPEED[@]+"${CPU_SPEED[@]}"} \
   -device virtio-serial-pci -device mac-video-port ${TPM_ARGS[@]+"${TPM_ARGS[@]}"} \
   -serial "unix:run/$NAME-serial.sock,server=on,wait=off" -monitor "unix:run/$NAME-monitor.sock,server,nowait" -qmp "unix:run/$NAME-qmp.sock,server,nowait" \
   > "logs/$NAME-gpu.log" 2>&1 &

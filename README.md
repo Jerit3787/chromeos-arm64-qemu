@@ -20,6 +20,7 @@ the Mac's GPU.
 | Video encoding on the Mac | H.264, through VideoToolbox. Tested in Android with a test program, not with an app yet |
 | Sound | Works |
 | Battery | ChromeOS shows the Mac's battery |
+| Processor speed | ChromeOS shows the speed it really runs at; the processor's name is missing |
 | Trackpad | Scrolling and swipes with two to five fingers reach ChromeOS; the Mac leaves them alone meanwhile |
 | Mouse | Goes in and out of the window by itself |
 | Setup | An app downloads ChromeOS from Google, makes the disk and adds the drivers; later it only updates the drivers |
@@ -62,9 +63,9 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 
 | Change | Where | Why |
 |---|---|---|
-| QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, video port, hardware ID, touchpad, less waiting for its lock | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS; Android waited for QEMU a quarter of the time |
+| QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, processor speed, video port, hardware ID, touchpad, less waiting for its lock | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS; Android waited for QEMU a quarter of the time |
 | virglrenderer: ES 3.0, MSAA fallbacks, video frames and faster uploads for Metal; three Venus fixes | [fork](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-split-yuv), [patches](patches/) | Chrome needs ES 3.0; NV12 and YV12 need a texture per plane; each picture filled new memory |
-| Guest kernel 6.6: config and six patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; KVM bugs, two of which stopped Android; quick access to graphics buffers; battery charge |
+| Guest kernel 6.6: config and seven patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; KVM bugs, two of which stopped Android; quick access to graphics buffers; battery charge; processor speed |
 | Venus driver for hosts with MoltenVK | [patch](patches/mesa-25.2.8-venus-moltenvk.patch) | Shared pictures and fences, which macOS can't export; ads were black |
 | minigbm: video buffers | [guest/minigbm](guest/minigbm) | Android's video frames got no buffer |
 | Video decoder and encoder for Android | [guest/mac-video](guest/mac-video) | There is no video hardware in the VM |
@@ -99,7 +100,7 @@ like pulling the plug.
 | Variable | Default | |
 |---|---|---|
 | `VM_FILES` | `work/rauru-vm` | Folder with QEMU and its libraries |
-| `KERNEL` | `work/vmlinuz-r158-6.6.E` | Guest kernel |
+| `KERNEL` | `work/vmlinuz-r158-6.6.G` | Guest kernel |
 | `VM_MEM`, `VM_SMP` | `8G`, `8` | Android takes 3.5 GB of it and Linux 2 GB, for as long as they run |
 | `SSH_PORT` | `9555` | Port on 127.0.0.1 for SSH |
 | `TPM` | `1` | `0` starts without a TPM |

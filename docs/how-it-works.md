@@ -313,3 +313,18 @@ uniform vectors, and the Mac allows 1024.
 
 QEMU's network offered the VM IPv6 although the Mac's own connection had none, so an IPv6 connection hung until its timeout instead of failing at once. `start-rauru.sh` turns it off
 with `ipv6=off`. Remove that if your network has IPv6 and you need it.
+
+## Diagnostics showed 0.000 GHz
+
+A Chromebook's processor driver reports the speed; the VM had none.
+
+**Fix:** QEMU's `mac-cpu` device (`qemu-11.2.0-cpu-speed.patch`) divides the cycles that QEMU used by the time it was running, both from `proc_pid_rusage`. That is
+the speed ChromeOS really got, needs no administrator rights, and is one number for all processors, because macOS moves them between its cores. The highest speed is from
+the tables of the Mac's power manager. A small driver (`linux-6.6-mac-cpufreq.patch`) shows them.
+
+- With two busy processors ChromeOS showed 3.79 to 3.87 GHz; counting instructions of one cycle each gave 3.75 to 3.80 GHz.
+- ChromeOS wants to choose a governor and logs errors if it can't. So any can be chosen, but none has an effect: macOS decides on the speed.
+- ChromeOS's KVM answers when Android's kernel asks for the list of speeds. It used the driver's list without looking if there is one, and crashed as soon as Android started,
+  which it does only after the sign-in. The patch corrects that too. Android gets the same answers as without the driver.
+- The name is left out on purpose. ChromeOS only knows Qualcomm's, MediaTek's and Rockchip's on ARM: with the name in the place it reads, it showed "Qualcomm Snapdragon Apple M4"
+  and told Android that Qualcomm made the chip. Games may choose their graphics settings by that.

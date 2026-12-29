@@ -1,0 +1,291 @@
+From 2150a00d5fe86d31de7ea018c0091e287c3f4f8e Mon Sep 17 00:00:00 2001
+From: Jerit3787 <64518580+Jerit3787@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:09:34 +0800
+Subject: [PATCH] hw/misc: add mac-cpu, the speed of the Mac's processor
+
+The guest can show the speed that this QEMU really runs at: the cycles it used divided by the time it was running. Linux needs a driver for it, compatible "qemu,mac-cpu".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ hw/arm/virt.c             |   2 +
+ hw/core/sysbus-fdt.c      |  17 ++++
+ hw/misc/mac-cpu.c         | 173 ++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build       |   2 +-
+ include/hw/misc/mac-cpu.h |  12 +++
+ 5 files changed, 205 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/mac-cpu.c
+ create mode 100644 include/hw/misc/mac-cpu.h
+
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 84d9f7b..3cbc721 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -35,6 +35,7 @@
+ #include "qemu/target-info.h"
+ #include "monitor/qdev.h"
+ #include "hw/misc/goldfish-battery.h"
++#include "hw/misc/mac-cpu.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/arm/boot.h"
+ #include "hw/arm/virt.h"
+@@ -4203,6 +4204,7 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_ARM_SMMUV3);
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_WDT_SBSA);
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_GOLDFISH_BATTERY);
++    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_MAC_CPU);
+ #ifdef CONFIG_TPM
+     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_TPM_TIS_SYSBUS);
+ #endif
+diff --git a/hw/core/sysbus-fdt.c b/hw/core/sysbus-fdt.c
+index b6ffe6f..4735266 100644
+--- a/hw/core/sysbus-fdt.c
++++ b/hw/core/sysbus-fdt.c
+@@ -35,6 +35,7 @@
+ #include "hw/core/platform-bus.h"
+ #include "hw/display/ramfb.h"
+ #include "hw/misc/goldfish-battery.h"
++#include "hw/misc/mac-cpu.h"
+ #include "hw/uefi/var-service-api.h"
+ #include "hw/arm/fdt.h"
+ #include "hw/watchdog/sbsa_gwdt.h"
+@@ -143,6 +144,21 @@ static int add_goldfish_battery_node(SysBusDevice *sbdev, void *opaque)
+     return 0;
+ }
+ 
++static int add_mac_cpu_node(SysBusDevice *sbdev, void *opaque)
++{
++    PlatformBusFDTData *data = opaque;
++    uint64_t mmio_base = platform_bus_get_mmio_addr(data->pbus, sbdev, 0);
++    char *nodename = g_strdup_printf("%s/cpu-speed@%" PRIx64,
++                                     data->pbus_node_name, mmio_base);
++
++    qemu_fdt_add_subnode(data->fdt, nodename);
++    qemu_fdt_setprop_string(data->fdt, nodename, "compatible", "qemu,mac-cpu");
++    qemu_fdt_setprop_sized_cells(data->fdt, nodename, "reg",
++                                 1, mmio_base, 1, MAC_CPU_REGS_SIZE);
++    g_free(nodename);
++    return 0;
++}
++
+ static int no_fdt_node(SysBusDevice *sbdev, void *opaque)
+ {
+     return 0;
+@@ -167,6 +183,7 @@ static const BindingEntry bindings[] = {
+     TYPE_BINDING(TYPE_UEFI_VARS_SYSBUS, add_uefi_vars_node),
+     TYPE_BINDING(TYPE_WDT_SBSA, no_fdt_node),
+     TYPE_BINDING(TYPE_GOLDFISH_BATTERY, add_goldfish_battery_node),
++    TYPE_BINDING(TYPE_MAC_CPU, add_mac_cpu_node),
+     TYPE_BINDING("", NULL), /* last element */
+ };
+ 
+diff --git a/hw/misc/mac-cpu.c b/hw/misc/mac-cpu.c
+new file mode 100644
+index 0000000..6ab2d5b
+--- /dev/null
++++ b/hw/misc/mac-cpu.c
+@@ -0,0 +1,173 @@
++/*
++ * The speed of the Mac's processor, for the guest to show
++ *
++ * The speed is the one this QEMU has really run at: the cycles it used divided
++ * by the time it was running.  All virtual processors share it, because macOS
++ * moves their threads between the Mac's cores.  The guest can't change it.
++ * Linux needs a driver for it (compatible "qemu,mac-cpu").
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/misc/mac-cpu.h"
++#include "migration/vmstate.h"
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOKitLib.h>
++#include <libproc.h>
++#include <mach/mach_time.h>
++
++enum {
++    REG_MIN_KHZ = 0x00,
++    REG_MAX_KHZ = 0x04,
++    REG_CUR_KHZ = 0x08,
++};
++
++#define SAMPLE_NS (200 * SCALE_MS)
++
++struct MacCpuState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t min_khz, max_khz, cur_khz;
++
++    /* the last sample */
++    int64_t when;
++    uint64_t cycles, cpu_ns;
++};
++
++/* The speeds are in pairs with voltages, in kHz since the M4 and in Hz before. */
++static void add_speeds(MacCpuState *s, io_service_t pmgr, CFStringRef key)
++{
++    CFTypeRef v = IORegistryEntryCreateCFProperty(pmgr, key,
++                                                  kCFAllocatorDefault, 0);
++
++    if (!v) {
++        return;
++    }
++    if (CFGetTypeID(v) == CFDataGetTypeID()) {
++        const uint8_t *p = CFDataGetBytePtr(v);
++
++        for (CFIndex i = 0; i + 8 <= CFDataGetLength(v); i += 8) {
++            uint32_t khz = ldl_le_p(p + i);
++
++            if (khz >= 100 * 1000 * 1000) {
++                khz /= 1000;
++            }
++            if (khz) {
++                s->max_khz = MAX(s->max_khz, khz);
++                s->min_khz = s->min_khz ? MIN(s->min_khz, khz) : khz;
++            }
++        }
++    }
++    CFRelease(v);
++}
++
++static void take_sample(MacCpuState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    struct rusage_info_v4 r;
++    mach_timebase_info_data_t tb;
++    uint64_t cpu_ns;
++
++    if ((s->when && now - s->when < SAMPLE_NS) ||
++        proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r)) {
++        return;
++    }
++    mach_timebase_info(&tb);
++    cpu_ns = (r.ri_user_time + r.ri_system_time) * tb.numer / tb.denom;
++    if (cpu_ns > s->cpu_ns) {
++        uint64_t khz = (r.ri_cycles - s->cycles) * 1000000 /
++                       (cpu_ns - s->cpu_ns);
++
++        s->cur_khz = MIN(MAX(khz, s->min_khz), s->max_khz);
++    }
++    s->when = now;
++    s->cycles = r.ri_cycles;
++    s->cpu_ns = cpu_ns;
++}
++
++static uint64_t mac_cpu_read(void *opaque, hwaddr addr, unsigned size)
++{
++    MacCpuState *s = opaque;
++
++    switch (addr) {
++    case REG_MIN_KHZ:
++        return s->min_khz;
++    case REG_MAX_KHZ:
++        return s->max_khz;
++    case REG_CUR_KHZ:
++        take_sample(s);
++        return s->cur_khz;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, addr);
++        return 0;
++    }
++}
++
++static void mac_cpu_write(void *opaque, hwaddr addr, uint64_t val,
++                          unsigned size)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                  __func__, addr);
++}
++
++static const MemoryRegionOps mac_cpu_ops = {
++    .read = mac_cpu_read,
++    .write = mac_cpu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void mac_cpu_realize(DeviceState *dev, Error **errp)
++{
++    MacCpuState *s = MAC_CPU(dev);
++    io_service_t pmgr = IOServiceGetMatchingService(kIOMainPortDefault,
++                                                    IOServiceNameMatching("pmgr"));
++
++    if (pmgr) {
++        add_speeds(s, pmgr, CFSTR("voltage-states1-sram")); /* efficiency */
++        add_speeds(s, pmgr, CFSTR("voltage-states5-sram")); /* performance */
++        IOObjectRelease(pmgr);
++    }
++    take_sample(s);
++    memory_region_init_io(&s->iomem, OBJECT(s), &mac_cpu_ops, s, TYPE_MAC_CPU,
++                          MAC_CPU_REGS_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++}
++
++static const VMStateDescription vmstate_mac_cpu = {
++    .name = TYPE_MAC_CPU,
++    .unmigratable = 1,
++};
++
++static void mac_cpu_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "Speed of the Mac's processor";
++    dc->realize = mac_cpu_realize;
++    dc->vmsd = &vmstate_mac_cpu;
++    dc->user_creatable = true;
++    dc->hotpluggable = false;
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo mac_cpu_info = {
++    .name = TYPE_MAC_CPU,
++    .parent = TYPE_DYNAMIC_SYS_BUS_DEVICE,
++    .instance_size = sizeof(MacCpuState),
++    .class_init = mac_cpu_class_init,
++};
++
++static void mac_cpu_register_types(void)
++{
++    type_register_static(&mac_cpu_info);
++}
++type_init(mac_cpu_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 127c956..ed1f67f 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -184,5 +184,5 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
+ system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
+ 
+ if host_os == 'darwin'
+-  system_ss.add(when: 'CONFIG_PLATFORM_BUS', if_true: [files('goldfish-battery.c'), iokit, coref])
++  system_ss.add(when: 'CONFIG_PLATFORM_BUS', if_true: [files('goldfish-battery.c', 'mac-cpu.c'), iokit, coref])
+ endif
+diff --git a/include/hw/misc/mac-cpu.h b/include/hw/misc/mac-cpu.h
+new file mode 100644
+index 0000000..569a184
+--- /dev/null
++++ b/include/hw/misc/mac-cpu.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_MISC_MAC_CPU_H
++#define HW_MISC_MAC_CPU_H
++
++#include "hw/core/sysbus.h"
++
++#define TYPE_MAC_CPU "mac-cpu"
++OBJECT_DECLARE_SIMPLE_TYPE(MacCpuState, MAC_CPU)
++
++#define MAC_CPU_REGS_SIZE 0x1000
++
++#endif
+-- 
+2.56.1
+

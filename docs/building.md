@@ -32,7 +32,7 @@ libraries.
 ## QEMU
 
 Source: [Jerit3787/qemu](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), branch `utm-cocoa-egl-11.2.0`, or
-upstream 11.2.0 plus the six patches.
+upstream 11.2.0 plus the seven patches.
 
 ```bash
 mkdir build && cd build
