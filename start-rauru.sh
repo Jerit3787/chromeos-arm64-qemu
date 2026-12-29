@@ -7,7 +7,7 @@
 #   MOLTENVK=moltenvk-patched ./start-rauru.sh   MoltenVK with patches/moltenvk-b5680e3-missing-descriptor-set.patch
 set -euo pipefail
 cd -P "$(dirname "$0")"; R="$(pwd -P)"; V="${VM_FILES:-$R/work/rauru-vm}"
-IMAGE="${1:-images/chromeos.bin}"; NAME="${2:-chromeos}"; KERNEL="${KERNEL:-work/vmlinuz-r158-6.6.D}"; SSH_PORT="${SSH_PORT:-9555}"; QEMU="${QEMU:-$V/bin/qemu-system-aarch64}"
+IMAGE="${1:-images/chromeos.bin}"; NAME="${2:-chromeos}"; KERNEL="${KERNEL:-work/vmlinuz-r158-6.6.E}"; SSH_PORT="${SSH_PORT:-9555}"; QEMU="${QEMU:-$V/bin/qemu-system-aarch64}"
 for f in "$IMAGE" "$KERNEL" "$QEMU"; do [[ -e "$f" ]] || { echo "missing: $f" >&2; exit 1; }; done
 # Two VMs on one image would damage it.
 if P=$(lsof -t -- "$IMAGE" 2>/dev/null); then echo "$IMAGE is already in use (process $(echo $P)); the VM is probably running." >&2; exit 1; fi

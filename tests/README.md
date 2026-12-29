@@ -11,6 +11,7 @@
 | `input/fingers.py` | Mac, with a running VM | Moves made-up fingers on the VM's touchpad |
 | `../tpm/test-cros-tpm.py` | Mac | The TPM helper; `make -C tpm test` |
 | `kernel/udmabuf-unmap.c` | The guest | A dma-buf stays valid after its memfd is closed. On an unfixed kernel this triggers a kernel BUG report, so use a throwaway VM |
+| `kernel/kvm-touch.c` | The guest | How long a KVM guest takes to touch a graphics buffer for the first time, and that it always gets the right pages; also that read-only memory stays read-only |
 | `venus/vkprobe.c`, `fence-fd.c`, `yuv-import.c`, `thread-exit.c` | The guest | The Venus driver: drawing, fences, video frames, unloading. `vkprobe` needs `vert.h` and `frag.h` as below |
 | `venus/kvm-blob.c` | The guest | A KVM guest can use GPU memory; fails on an unpatched 6.6 kernel |
 | `video/mac-dec-test.sh` | Mac | The Mac's decoder gives the same pictures as ffmpeg's |

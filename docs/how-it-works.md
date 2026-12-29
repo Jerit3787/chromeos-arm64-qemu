@@ -97,11 +97,26 @@ from this one instruction.
 
 Scrolling did not get clearly better.
 
-**Not fixed:** the first time Android's processor reads a graphics buffer, ChromeOS's KVM maps it one 4 KiB page at a time: 2025 faults for a 1080p picture, 70 to 90 ms on a quiet
-Mac. An encoder uses about 19 buffers in turn, so a recording is slow until all of them have been used. Letting KVM map the neighbouring pages too should
-help; nobody has tried.
+These were measured when the Mac had compressed most of the VM's memory. In a freshly started VM, Android's settings open in 0.3 s.
 
-`screenrecord` can't show any of this. Each app window goes to ChromeOS by itself, so Android's own screen picture is empty and never changes. Use
+## Recordings in Android started slowly
+
+**Cause:** the first time Android's processor reads a graphics buffer, ChromeOS's KVM mapped it one 4 KiB page at a time: 2025 faults for a 1080p picture. An encoder uses about 19
+buffers in turn, so a recording was slow until all of them had been used.
+
+**Fix:** after such a fault, KVM also maps up to 63 pages around it (`linux-6.6-kvm-pfnmap-fault-around.patch`). `/sys/module/kvm/parameters/pfnmap_fault_around` changes the
+number while ChromeOS runs; 0 turns it off.
+
+| Same kernel, off and on in turn | Off | On |
+|---|---|---|
+| First touch of a buffer, per page (`tests/kernel/kvm-touch.c`) | 33 µs | 3.7 µs |
+| First read of a 1080p picture in Android (`tests/android/buffer-read.c`) | 71–76 ms | 12 ms |
+| First 50 pictures of a 1080p recording (`tests/android/gpu-enc.c`) | 26–28 per second | 84–87 per second |
+| Its first picture | after 450–598 ms | after 122 ms |
+
+The test for this found another bug: a KVM guest could write to graphics memory in a read-only slot (`linux-6.6-kvm-readonly-pfnmap.patch`).
+
+`screenrecord` can't show how fast recording is. Each app window goes to ChromeOS by itself, so Android's own screen picture is empty and never changes. Use
 `tests/android/gpu-enc.c`.
 
 ## Videos in Android

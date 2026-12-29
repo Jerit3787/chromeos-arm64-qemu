@@ -1,0 +1,18 @@
+KVM: respect read-only memslots for PFNMAP memory
+
+For a read fault, hva_to_pfn_remapped() reports whether the host's PTE is
+writable, also when the memslot is read-only. The page was then mapped
+writable, and the guest could write to it. Other memory isn't affected.
+
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -2796,7 +2796,8 @@
+ 
+ 	pte = ptep_get(ptep);
+ 
+-	kfp->writable = pte_write(pte);
++	/* try_map_writable is off for read faults in a read-only slot. */
++	kfp->writable = pte_write(pte) && (write_fault || kfp->try_map_writable);
+ 	pfn = pte_pfn(pte);
+ 
+ 	page = kvm_pfn_to_refcounted_page(pfn);

@@ -32,8 +32,7 @@ Known limits:
 
 - `virgl_render_server` crashed twice on the Mac with Android drawing on its GPU. The cause isn't known. A patch for MoltenVK
   that should avoid it is included, but has not been tried with Android.
-- Recordings in Android start slowly: about 2 pictures per second for the first 60, then 45 or more. See
-  [how it works](docs/how-it-works.md#android-was-slow-at-mapping-memory).
+- Android gets several times slower when the Mac runs short of memory. Restarting ChromeOS seems to help.
 - A sound gap now and then is still possible; the fix has only been in use briefly.
 - Idle suspend has to be off: the VM froze when ChromeOS went to sleep by itself.
 - The app's whole way from the download to Android hasn't been done in one go. Its parts have been tested, the download with a small file.
@@ -64,7 +63,7 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 |---|---|---|
 | QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, video port, hardware ID, touchpad | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS |
 | virglrenderer: ES 3.0, MSAA fallbacks and video frames for Metal | [fork](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-split-yuv), [patches](patches/) | Chrome needs ES 3.0; NV12 and YV12 need a texture per plane |
-| Guest kernel 6.6: config and four patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; two KVM bugs that stopped Android; battery charge |
+| Guest kernel 6.6: config and six patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; KVM bugs, two of which stopped Android; quick access to graphics buffers; battery charge |
 | Venus driver for hosts with MoltenVK | [patch](patches/mesa-25.2.8-venus-moltenvk.patch) | Shared pictures and fences, which macOS can't export |
 | minigbm: video buffers | [guest/minigbm](guest/minigbm) | Android's video frames got no buffer |
 | Video decoder and encoder for Android | [guest/mac-video](guest/mac-video) | There is no video hardware in the VM |
@@ -99,7 +98,7 @@ like pulling the plug.
 | Variable | Default | |
 |---|---|---|
 | `VM_FILES` | `work/rauru-vm` | Folder with QEMU and its libraries |
-| `KERNEL` | `work/vmlinuz-r158-6.6.D` | Guest kernel |
+| `KERNEL` | `work/vmlinuz-r158-6.6.E` | Guest kernel |
 | `VM_MEM`, `VM_SMP` | `7G`, `8` | Android takes 4 GB of it |
 | `SSH_PORT` | `9555` | Port on 127.0.0.1 for SSH |
 | `TPM` | `1` | `0` starts without a TPM |

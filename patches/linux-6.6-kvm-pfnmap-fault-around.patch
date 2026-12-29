@@ -1,0 +1,171 @@
+KVM: arm64: map the neighbours of a page of a graphics buffer too
+
+GEM shmem and udmabuf buffers are VM_PFNMAP and faulted in page by page, and
+KVM did the same in stage 2: a guest that reads a 1080p picture for the first
+time took 2025 faults. When the host is itself a VM, each one is expensive.
+
+After such a fault, map up to 63 more pages: those of the same aligned block
+of 64 that are inside the memslot and the VMA. They are looked up like the page
+that faulted, before mmu_lock is taken, so mmu_invalidate_retry() covers them.
+Not done with MTE, with dirty logging or for permission faults.
+
+First touch of a virtio-gpu buffer (tests/kernel/kvm-touch.c): 33 us a page
+before, 3.7 us after. kvm.pfnmap_fault_around=0 turns it off, also at run time.
+
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1400,6 +1400,108 @@
+ 	return vma->vm_flags & VM_MTE_ALLOWED;
+ }
+ 
++/*
++ * Graphics buffers (GEM shmem, udmabuf) are mapped into the VMM page by page,
++ * and a guest usually goes on to use all of a buffer. Map the pages around a
++ * fault as well, or every one of them costs an exit, which is slow when this
++ * is itself a VM. 0 or 1 turns it off; it's rounded down to a power of two.
++ */
++#define PFNMAP_FAULT_AROUND_MAX	64
++static unsigned int pfnmap_fault_around = PFNMAP_FAULT_AROUND_MAX;
++module_param(pfnmap_fault_around, uint, 0644);
++
++struct fault_around {
++	unsigned int nr;
++	gfn_t start, end;
++	u8 offset[PFNMAP_FAULT_AROUND_MAX];	/* from start */
++	kvm_pfn_t pfn[PFNMAP_FAULT_AROUND_MAX];
++	DECLARE_BITMAP(writable, PFNMAP_FAULT_AROUND_MAX);
++};
++
++/*
++ * Choose the pages: aligned in the guest, so that they share the last level
++ * table, and inside both the memslot and the VMA.
++ */
++static void fault_around_range(struct fault_around *fa,
++			       struct kvm_memory_slot *memslot,
++			       struct vm_area_struct *vma,
++			       unsigned long hva, gfn_t gfn)
++{
++	unsigned int nr = min_t(unsigned int, READ_ONCE(pfnmap_fault_around),
++				PFNMAP_FAULT_AROUND_MAX);
++
++	if (nr < 2 || (vma->vm_flags & (VM_PFNMAP | VM_IO)) != VM_PFNMAP)
++		return;
++
++	nr = rounddown_pow_of_two(nr);
++	fa->start = max3(ALIGN_DOWN(gfn, nr), memslot->base_gfn,
++			 gfn - min_t(gfn_t, gfn, (hva - vma->vm_start) >> PAGE_SHIFT));
++	fa->end = min3(ALIGN_DOWN(gfn, nr) + nr,
++		       memslot->base_gfn + memslot->npages,
++		       gfn + ((vma->vm_end - hva) >> PAGE_SHIFT));
++}
++
++/* Look the pages up, and take references. Errors only mean fewer pages. */
++static void fault_around_get(struct fault_around *fa,
++			     struct kvm_memory_slot *memslot, gfn_t fault_gfn)
++{
++	gfn_t gfn;
++
++	for (gfn = fa->start; gfn < fa->end; gfn++) {
++		bool writable = false;
++		kvm_pfn_t pfn;
++
++		if (gfn == fault_gfn)
++			continue;
++		pfn = __gfn_to_pfn_memslot(memslot, gfn, false, false, NULL,
++					   false, &writable, NULL);
++		if (is_error_noslot_pfn(pfn))
++			break;
++		if (kvm_is_device_pfn(pfn)) {
++			kvm_release_pfn_clean(pfn);
++			break;
++		}
++		fa->offset[fa->nr] = gfn - fa->start;
++		fa->pfn[fa->nr] = pfn;
++		__assign_bit(fa->nr, fa->writable, writable);
++		fa->nr++;
++	}
++}
++
++/*
++ * Called with mmu_lock held for reading, after the page that faulted has been
++ * mapped: the table is there, so nothing has to be allocated.
++ */
++static void fault_around_map(struct fault_around *fa, struct kvm *kvm,
++			     struct kvm_memory_slot *memslot,
++			     struct kvm_pgtable *pgt,
++			     enum kvm_pgtable_prot prot, void *memcache)
++{
++	unsigned int i;
++
++	prot &= ~KVM_PGTABLE_PROT_W;
++	for (i = 0; i < fa->nr; i++) {
++		bool writable = test_bit(i, fa->writable);
++		gfn_t gfn = fa->start + fa->offset[i];
++		int ret;
++
++		ret = kvm_pgtable_stage2_map(pgt, gfn << PAGE_SHIFT,
++					     PAGE_SIZE, __pfn_to_phys(fa->pfn[i]),
++					     prot | (writable ? KVM_PGTABLE_PROT_W : 0),
++					     memcache,
++					     KVM_PGTABLE_WALK_HANDLE_FAULT |
++					     KVM_PGTABLE_WALK_SHARED);
++		if (ret == -EAGAIN)	/* It's mapped already. */
++			continue;
++		if (ret)
++			break;
++		if (writable) {
++			kvm_set_pfn_dirty(fa->pfn[i]);
++			mark_page_dirty_in_slot(kvm, memslot, gfn);
++		}
++	}
++}
++
+ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
+ 			  struct kvm_memory_slot *memslot, unsigned long hva,
+ 			  unsigned long fault_status)
+@@ -1420,7 +1522,9 @@
+ 	long vma_pagesize, fault_granule;
+ 	enum kvm_pgtable_prot prot = KVM_PGTABLE_PROT_R;
+ 	struct kvm_pgtable *pgt;
++	struct fault_around fa;
+ 
++	fa.nr = fa.start = fa.end = 0;
+ 	fault_granule = 1UL << ARM64_HW_PGTABLE_LEVEL_SHIFT(fault_level);
+ 	write_fault = kvm_is_write_fault(vcpu);
+ 	exec_fault = kvm_vcpu_trap_is_exec_fault(vcpu);
+@@ -1501,6 +1605,10 @@
+ 
+ 	vfio_allow_any_uc = vma->vm_flags & VM_ALLOW_ANY_UNCACHED;
+ 
++	if (fault_status != ESR_ELx_FSC_PERM && !logging_active &&
++	    vma_pagesize == PAGE_SIZE && !kvm_has_mte(kvm))
++		fault_around_range(&fa, memslot, vma, hva, gfn);
++
+ 	/* Don't use the VMA after the unlock -- it may have vanished */
+ 	vma = NULL;
+ 
+@@ -1547,6 +1655,9 @@
+ 	if (exec_fault && device)
+ 		return -ENOEXEC;
+ 
++	if (!device)
++		fault_around_get(&fa, memslot, gfn);
++
+ 	read_lock(&kvm->mmu_lock);
+ 	pgt = vcpu->arch.hw_mmu->pgt;
+ 	if (mmu_invalidate_retry(kvm, mmu_seq))
+@@ -1618,9 +1729,14 @@
+ 		mark_page_dirty_in_slot(kvm, memslot, gfn);
+ 	}
+ 
++	if (!ret)
++		fault_around_map(&fa, kvm, memslot, pgt, prot, memcache);
++
+ out_unlock:
+ 	read_unlock(&kvm->mmu_lock);
+ 	kvm_release_pfn_clean(pfn);
++	while (fa.nr)
++		kvm_release_pfn_clean(fa.pfn[--fa.nr]);
+ 	return ret != -EAGAIN ? ret : 0;
+ }
+ 
