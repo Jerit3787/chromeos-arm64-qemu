@@ -111,6 +111,10 @@ meson setup bld -Dbuildtype=release -Dvulkan-drivers=virtio -Dgallium-drivers= -
 ninja -C bld src/virtio/vulkan/libvulkan_virtio.so
 ```
 
+The driver in use was built on the Mac instead, with `zig cc -target aarch64-linux-gnu.2.38` as the compiler in a Meson cross file and `-Dplatforms=`.
+That also needs a stub `libdrm.so.2` to link with, and `VK_KHR_display` taken out of `src/vulkan/meson.build` and `src/vulkan/wsi/meson.build`. Keep
+`VN_USE_WSI_PLATFORM` on: without it the driver no longer waits for imported fences.
+
 minigbm is patched as a binary, taken from your own image. The script stops if it doesn't find the code it knows (R158):
 
 ```bash

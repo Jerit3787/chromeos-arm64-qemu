@@ -33,7 +33,7 @@ anything goes wrong. `tools/guest_update.py IMAGE PACK --list` shows what would 
 | `guest/android-memory/baguette_dev.conf` | `/usr/local/vms/etc/baguette_dev.conf` | 2 GB for the Linux environment, no balloon |
 | `guest/android-memory/vm-reserve-memory`, `zz-reserve-memory.conf` | `/usr/sbin/`, `/etc/init/` | Reserves the memory of both in large pages and locks it |
 | `guest/android-memory/zz-compaction.conf` | `/etc/init/` | Stops the kernel from moving Android's memory around |
-| `guest/wrappers/virgl_render_server` | `/usr/libexec/` | Starts the render server without one of its sandbox rules. Made for Lavapipe; not tried without it since |
+| `guest/wrappers/virgl_render_server` | `/usr/libexec/` | Starts the render server without one of its sandbox rules (made for Lavapipe; not tried without that since), and has the Venus driver ask the Mac whether work is done (`VN_PERF`) |
 | `guest/wrappers/arc-prepare-host-generated-dir` | `/usr/sbin/` | Multiplies Android's watchdog timeouts by 60, from when its first start took 44 minutes; may no longer be needed |
 | `guest/reset/clobber-state` | `/sbin/clobber-state` | Clears the TPM when ChromeOS is reset |
 | `guest/reset/zz-vm-defaults.conf` | `/etc/init/` | Puts these memory settings back after a reset |

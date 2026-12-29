@@ -19,6 +19,9 @@
 | `kernel/udmabuf-unmap.c` | The guest | A dma-buf stays valid after its memfd is closed. On an unfixed kernel this triggers a kernel BUG report, so use a throwaway VM |
 | `kernel/kvm-touch.c` | The guest | How long a KVM guest takes to touch a graphics buffer for the first time, and that it always gets the right pages; also that read-only memory stays read-only |
 | `venus/vkprobe.c`, `fence-fd.c`, `yuv-import.c`, `thread-exit.c` | The guest | The Venus driver: drawing, fences, video frames, unloading. `vkprobe` needs `vert.h` and `frag.h` as below |
+| `venus/shared-keep.c` | The guest | A shared picture that is never handed back, as with WebGL in Android, still gets every drawing |
+| `venus/lazy-msaa.c`, `webgl-msaa.c` | The guest | Smooth edges as Android's WebGL draws them: the memory for them, and the drawing with Chrome's own ANGLE. `webgl-msaa` cases 3 to 5 pass; 0 to 2 (no samples) still fail |
+| `venus/shared-wait.c`, `idle-wait.c` | The guest | Waiting for the GPU always ends, and not before the picture is complete |
 | `venus/kvm-blob.c` | The guest | A KVM guest can use GPU memory; fails on an unpatched 6.6 kernel |
 | `video/mac-dec-test.sh` | Mac | The Mac's decoder gives the same pictures as ffmpeg's |
 | `video/mac-enc-test.sh` | Mac | The Mac's encoder: every picture comes out, in order, close to the original, at the asked rate. Needs the QEMU source |

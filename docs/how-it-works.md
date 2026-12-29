@@ -68,6 +68,21 @@ it when the picture changes hands. Fences are exported by the guest's kernel ins
 Two bugs in this patch were found later. A picture that was handed back undrawn came out magenta. And the driver was unloaded before its
 threads had ended, which crashed the render server (`tests/venus/thread-exit.c`).
 
+## Ads in Android apps stayed black
+
+Video ads played, but the part after them that you can play with was black. These are web pages that draw with WebGL. Four bugs were in the way; the
+last one was the cause:
+
+- **Memory that doesn't fit.** MoltenVK offers lazily allocated memory, but not for the pictures ANGLE needs it for, so WebGL with smooth edges failed
+  (`tests/venus/lazy-msaa.c`). The Mac's side no longer offers it.
+- **Done too early.** Venus lets the GPU write "done" into shared memory. Metal may do that before the work itself is finished. The driver now asks the Mac.
+- **A wait that never ended.** The Mac's side sleeps when there is nothing to do, and a lost notification left it asleep. It now also looks by itself.
+- **Pictures that are never handed back.** The driver copies a shared picture into the guest's memory when a program releases it. ANGLE acquires a WebGL
+  picture once and never releases it, which makes no difference where memory is really shared. Each frame was drawn correctly on the Mac, but nobody else got to see it.
+  The driver now copies such pictures after each drawing, until a program releases them for the first time (`tests/venus/shared-keep.c`).
+
+Not covered: shaders that write such a picture as a storage image, and programs that acquire a picture once and then keep reading what others draw into it.
+
 ## Android slowed down after a minute
 
 At first all of its memory is in large pages. Then ChromeOS asks for memory back through the balloon, which breaks them up, and no free 2 MB blocks

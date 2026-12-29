@@ -31,6 +31,14 @@ func main() {
 		envMap[k] = v
 	}
 
+	// Venus lets the GPU write "done" to shared memory after the work of a
+	// submission. Metal may do that write before the work before it is done, so
+	// waits returned too early. Ask the renderer instead; that is also faster.
+	if _, set := envMap["VN_PERF"]; !set {
+		order = append(order, "VN_PERF")
+		envMap["VN_PERF"] = "no_fence_feedback,no_semaphore_feedback"
+	}
+
 	logToFile := false
 	extraEnv := false
 	if data, err := os.ReadFile(confPath); err == nil {

@@ -22,15 +22,115 @@ diff -Nur a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
 diff -Nur a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
 --- a/src/virtio/vulkan/vn_command_buffer.c
 +++ b/src/virtio/vulkan/vn_command_buffer.c
-@@ -737,6 +737,7 @@
+@@ -602,6 +602,8 @@
+    cmd->builder.subpass_index = 0;
+    cmd->builder.view_mask = vn_render_pass_get_subpass_view_mask(pass, 0);
+ 
++   vn_shadow_cmd_begin_render_pass(cmd, fb, begin_info);
++
+    if (!pass->present_count)
+       return;
+ 
+@@ -680,6 +682,8 @@
+ {
+    cmd->builder.in_render_pass = true;
+    cmd->builder.view_mask = rendering_info->viewMask;
++
++   vn_shadow_cmd_begin_rendering(cmd, rendering_info);
+ }
+ 
+ static inline void
+@@ -737,6 +741,8 @@
     /* reset cmd builder */
     vk_free(&cmd->base.vk.pool->alloc, cmd->builder.present_src_images);
     vn_cmd_pool_free_query_records(cmd_pool, &cmd->builder.query_records);
 +   util_dynarray_fini(&cmd->builder.shadow_transfers);
++   util_dynarray_fini(&cmd->builder.shadow_writes);
     memset(&cmd->builder, 0, sizeof(cmd->builder));
     list_inithead(&cmd->builder.query_records);
  
-@@ -1707,11 +1708,19 @@
+@@ -1124,6 +1130,8 @@
+    if (cmd->base.vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING)
+       return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   vn_shadow_cmd_end(cmd);
++
+    cmd_size = vn_sizeof_vkEndCommandBuffer(commandBuffer);
+    if (!vn_cs_encoder_reserve(&cmd->cs, cmd_size)) {
+       cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
+@@ -1420,6 +1428,7 @@
+                 uint32_t regionCount,
+                 const VkImageCopy *pRegions)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, dstImage);
+    VN_CMD_ENQUEUE(vkCmdCopyImage, commandBuffer, srcImage, srcImageLayout,
+                   dstImage, dstImageLayout, regionCount, pRegions);
+ }
+@@ -1428,6 +1437,7 @@
+ vn_CmdCopyImage2(VkCommandBuffer commandBuffer,
+                  const VkCopyImageInfo2 *pCopyImageInfo)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, pCopyImageInfo->dstImage);
+    VN_CMD_ENQUEUE(vkCmdCopyImage2, commandBuffer, pCopyImageInfo);
+ }
+ 
+@@ -1441,6 +1451,7 @@
+                 const VkImageBlit *pRegions,
+                 VkFilter filter)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, dstImage);
+    VN_CMD_ENQUEUE(vkCmdBlitImage, commandBuffer, srcImage, srcImageLayout,
+                   dstImage, dstImageLayout, regionCount, pRegions, filter);
+ }
+@@ -1449,6 +1460,7 @@
+ vn_CmdBlitImage2(VkCommandBuffer commandBuffer,
+                  const VkBlitImageInfo2 *pBlitImageInfo)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, pBlitImageInfo->dstImage);
+    VN_CMD_ENQUEUE(vkCmdBlitImage2, commandBuffer, pBlitImageInfo);
+ }
+ 
+@@ -1460,6 +1472,7 @@
+                         uint32_t regionCount,
+                         const VkBufferImageCopy *pRegions)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, dstImage);
+    VN_CMD_ENQUEUE(vkCmdCopyBufferToImage, commandBuffer, srcBuffer, dstImage,
+                   dstImageLayout, regionCount, pRegions);
+ }
+@@ -1469,6 +1482,7 @@
+    VkCommandBuffer commandBuffer,
+    const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, pCopyBufferToImageInfo->dstImage);
+    VN_CMD_ENQUEUE(vkCmdCopyBufferToImage2, commandBuffer,
+                   pCopyBufferToImageInfo);
+ }
+@@ -1524,6 +1538,7 @@
+                       uint32_t rangeCount,
+                       const VkImageSubresourceRange *pRanges)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, image);
+    VN_CMD_ENQUEUE(vkCmdClearColorImage, commandBuffer, image, imageLayout,
+                   pColor, rangeCount, pRanges);
+ }
+@@ -1560,6 +1575,7 @@
+                    uint32_t regionCount,
+                    const VkImageResolve *pRegions)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, dstImage);
+    VN_CMD_ENQUEUE(vkCmdResolveImage, commandBuffer, srcImage, srcImageLayout,
+                   dstImage, dstImageLayout, regionCount, pRegions);
+ }
+@@ -1568,6 +1584,7 @@
+ vn_CmdResolveImage2(VkCommandBuffer commandBuffer,
+                     const VkResolveImageInfo2 *pResolveImageInfo)
+ {
++   vn_shadow_cmd_add_write(commandBuffer, pResolveImageInfo->dstImage);
+    VN_CMD_ENQUEUE(vkCmdResolveImage2, commandBuffer, pResolveImageInfo);
+ }
+ 
+@@ -1707,11 +1724,19 @@
     pImageMemoryBarriers = vn_cmd_pipeline_barrier_fix_image_memory_barriers(
        cmd, pImageMemoryBarriers, imageMemoryBarrierCount);
  
@@ -50,7 +150,7 @@ diff -Nur a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command
  }
  
  void
-@@ -1723,7 +1732,14 @@
+@@ -1723,7 +1748,14 @@
  
     pDependencyInfo = vn_cmd_fix_dependency_infos(cmd, 1, pDependencyInfo);
  
@@ -65,12 +165,14 @@ diff -Nur a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command
  }
  
  void
-@@ -1950,6 +1966,8 @@
+@@ -1950,6 +1982,10 @@
        struct vn_command_buffer *secondary_cmd =
           vn_command_buffer_from_handle(pCommandBuffers[i]);
        vn_cmd_merge_query_records(primary_cmd, secondary_cmd);
 +      util_dynarray_append_dynarray(&primary_cmd->builder.shadow_transfers,
 +                                    &secondary_cmd->builder.shadow_transfers);
++      util_dynarray_append_dynarray(&primary_cmd->builder.shadow_writes,
++                                    &secondary_cmd->builder.shadow_writes);
     }
  }
  
@@ -86,12 +188,14 @@ diff -Nur a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command
  struct vn_command_pool {
     struct vn_command_pool_base base;
  
-@@ -65,6 +67,8 @@
+@@ -65,6 +67,10 @@
     bool is_simultaneous;
     /* track the recorded queries and resets */
     struct list_head query_records;
 +   /* track the copies for imported dma-bufs, see vn_shadow.h */
 +   struct util_dynarray shadow_transfers;
++   /* track the imported dma-bufs that are written, see vn_shadow.h */
++   struct util_dynarray shadow_writes;
  };
  
  struct vn_query_feedback_cmd;
@@ -270,12 +374,12 @@ diff -Nur a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
 +   bool has_shadow = false;
 +   for (uint32_t i = 0; i < bindInfoCount; i++)
 +      has_shadow |= vn_image_from_handle(pBindInfos[i].image)->shadow != NULL;
-+
+ 
 +   if (!has_shadow) {
 +      vn_async_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
 +                                  pBindInfos);
 +   }
- 
++
 +   VkResult result = VK_SUCCESS;
     for (uint32_t i = 0; i < bindInfoCount; i++) {
 +      VkResult bind_result = VK_SUCCESS;
@@ -346,24 +450,24 @@ diff -Nur a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
     /* override aspect mask for ahb images with tiling modifier */
     VkImageSubresource local_subresource;
     const VkImageAspectFlags aspect =
-@@ -1188,6 +1245,13 @@
+@@ -1187,6 +1244,13 @@
+ {
     struct vn_device *dev = vn_device_from_handle(device);
     struct vn_image *img = vn_image_from_handle(image);
- 
++
 +   if (img->shadow) {
 +      vn_GetImageSubresourceLayout(device, image,
 +                                   &pSubresource->imageSubresource,
 +                                   &pLayout->subresourceLayout);
 +      return;
 +   }
-+
+ 
     /* override aspect mask for ahb images with tiling modifier */
     VkImageSubresource2 local_subresource;
-    const VkImageAspectFlags aspect =
 diff -Nur a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
 --- a/src/virtio/vulkan/vn_image.h
 +++ b/src/virtio/vulkan/vn_image.h
-@@ -55,9 +55,14 @@
+@@ -55,8 +55,13 @@
     bool initialized;
  };
  
@@ -371,13 +475,12 @@ diff -Nur a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
 +
  struct vn_image {
     struct vn_image_base base;
- 
++
 +   /* non-NULL if the image stands in for an imported dma-buf */
 +   struct vn_shadow_image *shadow;
-+
+ 
     struct vn_image_memory_requirements requirements[4];
  
-    /* For VK_ANDROID_external_memory_android_hardware_buffer, real image
 diff -Nur a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
 --- a/src/virtio/vulkan/vn_physical_device.c
 +++ b/src/virtio/vulkan/vn_physical_device.c
@@ -412,10 +515,12 @@ diff -Nur a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physic
  
     simple_mtx_lock(&physical_dev->format_update_mutex);
     if (entry && !entry->valid) {
-@@ -2890,6 +2900,24 @@
+@@ -2888,6 +2898,24 @@
+       local_info.format = *pImageFormatInfo;
+       local_info.format.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
        pImageFormatInfo = &local_info.format;
-    }
- 
++   }
++
 +   /* See vn_shadow.h: the image won't be linear. */
 +   if (vn_shadow_wants_optimal_tiling(physical_dev, pImageFormatInfo)) {
 +      if (pImageFormatInfo != &local_info.format) {
@@ -432,11 +537,9 @@ diff -Nur a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physic
 +         }
 +         local_info.format.tiling = VK_IMAGE_TILING_OPTIMAL;
 +      }
-+   }
-+
+    }
+ 
     /* Check if image format props is in the cache. */
-    uint8_t key[SHA1_DIGEST_LENGTH] = { 0 };
-    const bool cacheable = vn_image_get_image_format_key(
 diff -Nur a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
 --- a/src/virtio/vulkan/vn_physical_device.h
 +++ b/src/virtio/vulkan/vn_physical_device.h
@@ -658,7 +761,7 @@ diff -Nur a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
 diff -Nur a/src/virtio/vulkan/vn_shadow.c b/src/virtio/vulkan/vn_shadow.c
 --- a/src/virtio/vulkan/vn_shadow.c
 +++ b/src/virtio/vulkan/vn_shadow.c
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,916 @@
 +/*
 + * Copyright 2026 Jerit3787
 + * SPDX-License-Identifier: MIT
@@ -685,6 +788,7 @@ diff -Nur a/src/virtio/vulkan/vn_shadow.c b/src/virtio/vulkan/vn_shadow.c
 +#include "vn_device_memory.h"
 +#include "vn_image.h"
 +#include "vn_physical_device.h"
++#include "vn_render_pass.h"
 +
 +struct vn_shadow_handle {
 +   uint32_t handle;
@@ -1230,6 +1334,9 @@ diff -Nur a/src/virtio/vulkan/vn_shadow.c b/src/virtio/vulkan/vn_shadow.c
 +   struct vn_shadow_image *shadow = img->shadow;
 +   const bool transfer = src_qfi != dst_qfi;
 +
++   if (transfer && vn_shadow_is_external(dst_qfi))
++      shadow->released = true;
++
 +   /* Nothing was written, so leave the dma-buf alone. */
 +   if (transfer && vn_shadow_is_external(dst_qfi) &&
 +       old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
@@ -1426,6 +1533,89 @@ diff -Nur a/src/virtio/vulkan/vn_shadow.c b/src/virtio/vulkan/vn_shadow.c
 +   return local_info;
 +}
 +
++void
++vn_shadow_cmd_add_write(VkCommandBuffer cmd_handle, VkImage image)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(cmd_handle);
++   struct vn_image *img = vn_image_from_handle(image);
++
++   if (!img || !img->shadow || !img->shadow->buf || img->shadow->released)
++      return;
++
++   util_dynarray_foreach(&cmd->builder.shadow_writes, struct vn_image *, it) {
++      if (*it == img)
++         return;
++   }
++   if (!cmd->builder.shadow_writes.mem_ctx &&
++       !cmd->builder.shadow_writes.data)
++      util_dynarray_init(&cmd->builder.shadow_writes, NULL);
++   util_dynarray_append(&cmd->builder.shadow_writes, struct vn_image *, img);
++}
++
++static void
++vn_shadow_cmd_add_view(struct vn_command_buffer *cmd, VkImageView view)
++{
++   if (view == VK_NULL_HANDLE)
++      return;
++   vn_shadow_cmd_add_write(
++      vn_command_buffer_to_handle(cmd),
++      vn_image_to_handle(
++         (struct vn_image *)vn_image_view_from_handle(view)->image));
++}
++
++void
++vn_shadow_cmd_begin_render_pass(struct vn_command_buffer *cmd,
++                                const struct vn_framebuffer *fb,
++                                const VkRenderPassBeginInfo *begin_info)
++{
++   const VkImageView *views = fb->image_views;
++   uint32_t count = fb->image_view_count;
++
++   if (!count) {
++      const VkRenderPassAttachmentBeginInfo *imageless_info =
++         vk_find_struct_const(begin_info->pNext,
++                              RENDER_PASS_ATTACHMENT_BEGIN_INFO);
++      if (!imageless_info)
++         return;
++      views = imageless_info->pAttachments;
++      count = imageless_info->attachmentCount;
++   }
++   for (uint32_t i = 0; i < count; i++)
++      vn_shadow_cmd_add_view(cmd, views[i]);
++}
++
++void
++vn_shadow_cmd_begin_rendering(struct vn_command_buffer *cmd,
++                              const VkRenderingInfo *info)
++{
++   /* The command buffer that resumes it has the same attachments. */
++   if (info->flags & VK_RENDERING_SUSPENDING_BIT)
++      return;
++
++   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
++      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
++      vn_shadow_cmd_add_view(cmd, att->imageView);
++      if (att->resolveMode != VK_RESOLVE_MODE_NONE)
++         vn_shadow_cmd_add_view(cmd, att->resolveImageView);
++   }
++}
++
++void
++vn_shadow_cmd_end(struct vn_command_buffer *cmd)
++{
++   if (cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++      return;
++
++   util_dynarray_foreach(&cmd->builder.shadow_writes, struct vn_image *, it) {
++      /* The layout isn't known here, and Metal has none. */
++      if (!(*it)->shadow->released) {
++         vn_shadow_record_copy(vn_command_buffer_to_handle(cmd),
++                               vn_image_to_handle(*it),
++                               VK_IMAGE_LAYOUT_GENERAL, true);
++      }
++   }
++}
++
 +bool
 +vn_shadow_cmd_has_transfer(VkCommandBuffer cmd_handle, bool release)
 +{
@@ -1491,7 +1681,7 @@ diff -Nur a/src/virtio/vulkan/vn_shadow.c b/src/virtio/vulkan/vn_shadow.c
 diff -Nur a/src/virtio/vulkan/vn_shadow.h b/src/virtio/vulkan/vn_shadow.h
 --- a/src/virtio/vulkan/vn_shadow.h
 +++ b/src/virtio/vulkan/vn_shadow.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,191 @@
 +/*
 + * Copyright 2026 Jerit3787
 + * SPDX-License-Identifier: MIT
@@ -1519,13 +1709,17 @@ diff -Nur a/src/virtio/vulkan/vn_shadow.h b/src/virtio/vulkan/vn_shadow.h
 + * - first use, even if it discards the contents: like acquire, so that the image
 + *   never starts with garbage
 + *
++ * - drawn, but never released: ANGLE acquires an EGLImage once and keeps it,
++ *   which real shared memory forgives. So a command buffer that writes an image
++ *   also releases it at its end, until the app has shown that it does releases.
++ *
 + * Submits that involve such transfers wait for the queue to become idle.
 + *
 + * Limits: linear, single-level 2D color images created with
 + * VkImageDrmFormatModifierExplicitCreateInfoEXT, whose planes (YUV) are all in
 + * one dma-buf. Buffers bound to imported
 + * memory do not see the dma-buf. Contents that only the host has written are
-+ * not read back.
++ * not read back. Writes of shaders to storage images need a release.
 + */
 +
 +struct vn_shadow_device {
@@ -1571,6 +1765,8 @@ diff -Nur a/src/virtio/vulkan/vn_shadow.h b/src/virtio/vulkan/vn_shadow.h
 +
 +   /* The image has got the dma-buf's contents once. */
 +   bool filled;
++   /* The app releases the image, so nobody expects its writes before that. */
++   bool released;
 +};
 +
 +/* A transfer recorded into a command buffer. */
@@ -1655,5 +1851,25 @@ diff -Nur a/src/virtio/vulkan/vn_shadow.h b/src/virtio/vulkan/vn_shadow.h
 +
 +bool
 +vn_shadow_cmd_has_transfer(VkCommandBuffer cmd, bool release);
++
++struct vn_command_buffer;
++struct vn_framebuffer;
++
++/* Note the images that a command buffer writes. */
++void
++vn_shadow_cmd_add_write(VkCommandBuffer cmd_handle, VkImage image);
++
++void
++vn_shadow_cmd_begin_render_pass(struct vn_command_buffer *cmd,
++                                const struct vn_framebuffer *fb,
++                                const VkRenderPassBeginInfo *begin_info);
++
++void
++vn_shadow_cmd_begin_rendering(struct vn_command_buffer *cmd,
++                              const VkRenderingInfo *info);
++
++/* Copy those out that the app doesn't release. */
++void
++vn_shadow_cmd_end(struct vn_command_buffer *cmd);
 +
 +#endif /* VN_SHADOW_H */
