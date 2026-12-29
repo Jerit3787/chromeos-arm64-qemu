@@ -23,13 +23,16 @@ meson setup build --prefix="$PREFIX" --buildtype=release -Dvenus=true -Dneptune=
   -Drender-server-mode=process -Dvulkan-dload=false -Dtests=false
 ```
 
+`-Dneptune=true` (DirectX) downloads a subproject. ChromeOS doesn't use it, and `false` works too for the library; the tested render server was built
+with `true`.
+
 Add an rpath for `$PREFIX/lib` to `libvirglrenderer.1.dylib` and `virgl_render_server` if they don't find their
 libraries.
 
 ## QEMU
 
 Source: [Jerit3787/qemu](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), branch `utm-cocoa-egl-11.2.0`, or
-upstream 11.2.0 plus the five patches.
+upstream 11.2.0 plus the six patches.
 
 ```bash
 mkdir build && cd build

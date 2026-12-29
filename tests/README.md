@@ -4,6 +4,9 @@
 |---|---|---|
 | `virtio-gpu/test_hostmem_map.py` | Mac | The guest really sees host blob memory that QEMU maps for it |
 | `virtio-gpu/test_scanout.py` | Mac | Scanout formats, sub-rectangles, scaling and disabling; opens windows and needs Screen Recording permission |
+| `virtio-gpu/upload-pieces.sh` | Mac | Pictures sent to virglrenderer arrive unchanged, in many formats, sizes and pieces, also when the GPU is still using the previous one; `-speed` measures |
+| `virtio-gpu/upload-guest.c` | The guest | The same from inside ChromeOS |
+| `qemu/notify-lock.py` | Mac | The VM's processors don't wait for QEMU's lock when they notify a device or switch to a VM of their own |
 | `app/test_setup.py`, `app/test_guest_update.py` | Mac | Making a disk, and adding drivers to an image or undoing it; with small made-up images. Need `e2fsprogs` |
 | `input/test-cocoa-pointer.c` | Mac | When the window lets the mouse go, and which touches are gestures |
 | `input/test-cocoa-capture.m` | Mac | The options that keep the Mac from acting on swipes |
@@ -34,6 +37,15 @@ The `virtio-gpu` tests boot a tiny guest program, not ChromeOS. They need Homebr
 ```bash
 QEMU_BIN=/path/to/qemu-system-aarch64 GPU_PREFIX=/path/to/prefix python3 tests/virtio-gpu/test_hostmem_map.py
 ```
+
+The other two on the Mac:
+
+```bash
+VIRGL_SRC=/path/to/virglrenderer tests/virtio-gpu/upload-pieces.sh "$PREFIX/include" work/rauru-vm/lib work/rauru-vm/lib/libvirglrenderer.1.dylib
+python3 tests/qemu/notify-lock.py work/rauru-vm/bin/qemu-system-aarch64 work/vmlinuz-r158-6.6.E     # needs zig
+```
+
+`VIRGL_SRC` is the source with its `build` folder.
 
 The `input` tests need the QEMU source:
 

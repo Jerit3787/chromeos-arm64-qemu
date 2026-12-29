@@ -1,0 +1,273 @@
+diff --git a/hw/virtio/virtio-pci.c b/hw/virtio/virtio-pci.c
+index 9ff8b63..9f4c374 100644
+--- a/hw/virtio/virtio-pci.c
++++ b/hw/virtio/virtio-pci.c
+@@ -1750,6 +1750,8 @@ static uint64_t virtio_pci_notify_read(void *opaque, hwaddr addr,
+                                        unsigned size)
+ {
+     VirtIOPCIProxy *proxy = opaque;
++
++    BQL_LOCK_GUARD();
+     if (virtio_bus_get_device(&proxy->bus) == NULL) {
+         return UINT64_MAX;
+     }
+@@ -1761,7 +1763,14 @@ static void virtio_pci_notify_write(void *opaque, hwaddr addr,
+                                     uint64_t val, unsigned size)
+ {
+     VirtIOPCIProxy *proxy = opaque;
+-    VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
++    VirtIODevice *vdev;
++
++    /*
++     * The region is lockless for the sake of queues with an ioeventfd, which
++     * don't come here. The others call straight into the device.
++     */
++    BQL_LOCK_GUARD();
++    vdev = virtio_bus_get_device(&proxy->bus);
+ 
+     unsigned queue = addr / virtio_pci_queue_mem_mult(proxy);
+ 
+@@ -1934,6 +1943,7 @@ static void virtio_pci_modern_regions_init(VirtIOPCIProxy *proxy,
+                           proxy,
+                           name->str,
+                           proxy->notify.size);
++    memory_region_enable_lockless_io(&proxy->notify.mr);
+ 
+     g_string_printf(name, "virtio-pci-notify-pio-%s", vdev_name);
+     memory_region_init_io(&proxy->notify_pio.mr, OBJECT(proxy),
+diff --git a/include/system/memory.h b/include/system/memory.h
+index 027ca81..092220c 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -599,6 +599,8 @@ struct MemoryRegion {
+     QTAILQ_HEAD(, CoalescedMemoryRange) coalesced;
+     const char *name;
+     unsigned ioeventfd_nb;
++    /* Protects ioeventfds and ioeventfd_nb from accesses without the BQL */
++    QemuSpin ioeventfd_lock;
+     MemoryRegionIoeventfd *ioeventfds;
+     RamDiscardManager *rdm; /* Only for RAM */
+ 
+diff --git a/system/memory.c b/system/memory.c
+index 56c5dd6..f08dbcb 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -1281,6 +1281,7 @@ static void memory_region_initfn(Object *obj)
+ 
+     mr->ops = &unassigned_mem_ops;
+     mr->enabled = true;
++    qemu_spin_init(&mr->ioeventfd_lock);
+     mr->romd_mode = true;
+     mr->destructor = memory_region_destructor_none;
+     QTAILQ_INIT(&mr->subregions);
+@@ -1442,6 +1443,17 @@ static bool memory_region_dispatch_write_eventfds(MemoryRegion *mr,
+     };
+     unsigned i;
+ 
++    if (!qatomic_read(&mr->ioeventfd_nb)) {
++        return false;
++    }
++
++    /*
++     * Lockless regions get here without the BQL. The notifier is signalled
++     * with the lock held, so that memory_region_del_eventfd() returns only
++     * once nobody uses it any more.
++     */
++    QEMU_LOCK_GUARD(&mr->ioeventfd_lock);
++
+     for (i = 0; i < mr->ioeventfd_nb; i++) {
+         ioeventfd.match_data = mr->ioeventfds[i].match_data;
+         ioeventfd.e = mr->ioeventfds[i].e;
+@@ -2445,12 +2457,14 @@ void memory_region_add_eventfd(MemoryRegion *mr,
+             break;
+         }
+     }
+-    ++mr->ioeventfd_nb;
++    qemu_spin_lock(&mr->ioeventfd_lock);
++    qatomic_set(&mr->ioeventfd_nb, mr->ioeventfd_nb + 1);
+     mr->ioeventfds = g_realloc(mr->ioeventfds,
+                                   sizeof(*mr->ioeventfds) * mr->ioeventfd_nb);
+     memmove(&mr->ioeventfds[i+1], &mr->ioeventfds[i],
+             sizeof(*mr->ioeventfds) * (mr->ioeventfd_nb-1 - i));
+     mr->ioeventfds[i] = mrfd;
++    qemu_spin_unlock(&mr->ioeventfd_lock);
+     ioeventfd_update_pending |= mr->enabled;
+     memory_region_transaction_commit();
+ }
+@@ -2482,11 +2496,13 @@ void memory_region_del_eventfd(MemoryRegion *mr,
+         }
+     }
+     assert(i != mr->ioeventfd_nb);
++    qemu_spin_lock(&mr->ioeventfd_lock);
+     memmove(&mr->ioeventfds[i], &mr->ioeventfds[i+1],
+             sizeof(*mr->ioeventfds) * (mr->ioeventfd_nb - (i+1)));
+-    --mr->ioeventfd_nb;
++    qatomic_set(&mr->ioeventfd_nb, mr->ioeventfd_nb - 1);
+     mr->ioeventfds = g_realloc(mr->ioeventfds,
+                                   sizeof(*mr->ioeventfds)*mr->ioeventfd_nb + 1);
++    qemu_spin_unlock(&mr->ioeventfd_lock);
+     ioeventfd_update_pending |= mr->enabled;
+     memory_region_transaction_commit();
+ }
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index 6417290..42468b5 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -2632,9 +2632,131 @@ static int hvf_handle_vmexit(CPUState *cpu, hv_vcpu_exit_t *exit)
+     return ret;
+ }
+ 
++/*
++ * Plain MMIO: address_space_rw() takes the BQL if the region needs it.
++ */
++static bool hvf_handle_mmio_unlocked(CPUState *cpu,
++                                     hv_vcpu_exit_exception_t *excp)
++{
++    uint64_t syndrome = excp->syndrome;
++    uint64_t ipa = excp->physical_address;
++    uint32_t len = 1 << FIELD_EX32(syndrome, DABORT_ISS, SAS);
++    uint32_t srt = FIELD_EX32(syndrome, DABORT_ISS, SRT);
++    bool iswrite = FIELD_EX32(syndrome, DABORT_ISS, WNR);
++    AddressSpace *as = cpu_get_address_space(cpu, ARMASIdx_NS);
++    uint64_t val = 0;
++
++    if (!FIELD_EX32(syndrome, DABORT_ISS, ISV) ||
++        FIELD_EX32(syndrome, DABORT_ISS, S1PTW) ||
++        FIELD_EX32(syndrome, DABORT_ISS, CM)) {
++        return false;
++    }
++
++    WITH_RCU_READ_LOCK_GUARD() {
++        hwaddr xlat, plen = len;
++        MemoryRegion *mr = address_space_translate(as, ipa, &xlat, &plen,
++                                                   iswrite,
++                                                   MEMTXATTRS_UNSPECIFIED);
++
++        /* Dirty page logging and the like */
++        if (memory_region_is_ram(mr) || memory_region_is_romd(mr)) {
++            return false;
++        }
++    }
++
++    trace_hvf_data_abort(excp->virtual_address, ipa, true, iswrite, false,
++                         len, srt);
++
++    if (iswrite) {
++        val = hvf_get_reg(cpu, srt);
++        address_space_write(as, ipa, MEMTXATTRS_UNSPECIFIED, &val, len);
++    } else {
++        address_space_read(as, ipa, MEMTXATTRS_UNSPECIFIED, &val, len);
++        if (FIELD_EX32(syndrome, DABORT_ISS, SSE)) {
++            val = sextract64(val, 0, len * 8);
++        }
++        hvf_set_reg(cpu, srt, val);
++    }
++    return true;
++}
++
++/*
++ * CNTHCTL_EL2 is kept by HVF and belongs to this vCPU alone. A guest that
++ * runs VMs of its own reads and writes it on every switch to one of them,
++ * which can be more than ten thousand times a second.
++ */
++static bool hvf_handle_sysreg_unlocked(CPUState *cpu,
++                                       hv_vcpu_exit_exception_t *excp)
++{
++    uint32_t reg = excp->syndrome & SYSREG_MASK;
++    uint32_t rt = (excp->syndrome >> 5) & 0x1f;
++    uint64_t val = 0;
++
++    if (reg != SYSREG_CNTHCTL_EL2) {
++        return false;
++    }
++
++    if (excp->syndrome & 1) {
++        if (hvf_sysreg_read(cpu, reg, &val)) {
++            return false;
++        }
++        trace_hvf_sysreg_read(reg, SYSREG_OP0(reg), SYSREG_OP1(reg),
++                              SYSREG_CRN(reg), SYSREG_CRM(reg),
++                              SYSREG_OP2(reg), val);
++        hvf_set_reg(cpu, rt, val);
++        return true;
++    }
++    return hvf_sysreg_write(cpu, reg, hvf_get_reg(cpu, rt)) == 0;
++}
++
++/*
++ * Handle the frequent exits that don't need the BQL without taking it.
++ * Otherwise each of them has to wait for whatever the main thread is doing.
++ *
++ * Returns true if the exit has been handled and the vCPU can go straight
++ * back to the guest.
++ */
++static bool hvf_handle_vmexit_unlocked(CPUState *cpu, hv_vcpu_exit_t *exit)
++{
++    uint64_t pc;
++    hv_return_t r;
++
++    /* Without an in-kernel irqchip the vtimer has to be synced on each exit */
++    if (exit->reason != HV_EXIT_REASON_EXCEPTION ||
++        !hvf_irqchip_in_kernel() || cpu_single_stepping(cpu)) {
++        return false;
++    }
++
++    switch (syn_get_ec(exit->exception.syndrome)) {
++    case EC_DATAABORT:
++        if (!hvf_handle_mmio_unlocked(cpu, &exit->exception)) {
++            return false;
++        }
++        break;
++    case EC_SYSTEMREGISTERTRAP:
++        if (!hvf_handle_sysreg_unlocked(cpu, &exit->exception)) {
++            return false;
++        }
++        break;
++    default:
++        return false;
++    }
++
++    /* flush any changed cpu state back to HVF */
++    flush_cpu_state(cpu);
++
++    r = hv_vcpu_get_reg(cpu->accel->fd, HV_REG_PC, &pc);
++    assert_hvf_ok(r);
++    r = hv_vcpu_set_reg(cpu->accel->fd, HV_REG_PC, pc + 4);
++    assert_hvf_ok(r);
++
++    return true;
++}
++
+ int hvf_arch_vcpu_exec(CPUState *cpu)
+ {
+     int ret;
++    bool handled;
+     hv_return_t r;
+ 
+     if (cpu->halted) {
+@@ -2656,10 +2778,22 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
+         }
+ 
+         bql_unlock();
+-        cpu_exec_start(cpu);
+-        r = hv_vcpu_run(cpu->accel->fd);
+-        cpu_exec_end(cpu);
++        do {
++            cpu_exec_start(cpu);
++            r = hv_vcpu_run(cpu->accel->fd);
++            cpu_exec_end(cpu);
++            /*
++             * A kick that arrives in here makes the next hv_vcpu_run() return
++             * at once, as it does for one between bql_unlock() and the run.
++             */
++            handled = r == HV_SUCCESS &&
++                      hvf_handle_vmexit_unlocked(cpu, cpu->accel->exit);
++        } while (handled && !qatomic_read(&cpu->interrupt_request));
+         bql_lock();
++        if (handled) {
++            ret = 0;
++            continue;
++        }
+         switch (r) {
+         case HV_SUCCESS:
+             ret = hvf_handle_vmexit(cpu, cpu->accel->exit);

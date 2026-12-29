@@ -40,7 +40,7 @@ INPUT=(); if grep -aq virtio-touchpad-pci "$QEMU"; then COCOA_EXTRA="${COCOA_EXT
   -vga none -device virtio-gpu-gl-pci,venus=on,blob=on,hostmem=2G,xres=2560,yres=1600 -display "cocoa,gl=es${COCOA_EXTRA:-}" \
   -device qemu-xhci -device usb-kbd -device usb-mouse ${INPUT[@]+"${INPUT[@]}"} \
   -device virtio-scsi-pci,id=scsi -device "scsi-hd,drive=hd,rotation_rate=1${DISK_EXTRA-,removable=on}" -drive "if=none,id=hd,file=$IMAGE,format=raw,cache=writeback" \
-  -device virtio-net-pci,netdev=eth0 -netdev "user,id=eth0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device virtio-rng-pci \
+  -device virtio-net-pci,netdev=eth0 -netdev "user,id=eth0,ipv6=off,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device virtio-rng-pci \
   -audiodev coreaudio,id=snd0 -device virtio-sound-pci,audiodev=snd0,streams=1 -device goldfish-battery,usable-percent=97 \
   -device virtio-serial-pci -device mac-video-port ${TPM_ARGS[@]+"${TPM_ARGS[@]}"} \
   -serial "unix:run/$NAME-serial.sock,server=on,wait=off" -monitor "unix:run/$NAME-monitor.sock,server,nowait" -qmp "unix:run/$NAME-qmp.sock,server,nowait" \

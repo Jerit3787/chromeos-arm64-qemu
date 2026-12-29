@@ -61,8 +61,8 @@ Android runs in its own VM inside ChromeOS, which is why nested virtualization m
 
 | Change | Where | Why |
 |---|---|---|
-| QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, video port, hardware ID, touchpad | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS |
-| virglrenderer: ES 3.0, MSAA fallbacks and video frames for Metal | [fork](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-split-yuv), [patches](patches/) | Chrome needs ES 3.0; NV12 and YV12 need a texture per plane |
+| QEMU 11.2.0 with UTM's Cocoa/EGL/Metal display, battery, video port, hardware ID, touchpad, less waiting for its lock | [fork](https://github.com/Jerit3787/qemu/tree/utm-cocoa-egl-11.2.0), [patches](patches/) | Upstream has nested HVF but no accelerated display on macOS; Android waited for QEMU a quarter of the time |
+| virglrenderer: ES 3.0, MSAA fallbacks, video frames and faster uploads for Metal | [fork](https://github.com/Jerit3787/virglrenderer/tree/metal-es30-split-yuv), [patches](patches/) | Chrome needs ES 3.0; NV12 and YV12 need a texture per plane; each picture filled new memory |
 | Guest kernel 6.6: config and six patches | [config](kernel/config-6.6-rauru), [patches](patches/) | Large pages; KVM bugs, two of which stopped Android; quick access to graphics buffers; battery charge |
 | Venus driver for hosts with MoltenVK | [patch](patches/mesa-25.2.8-venus-moltenvk.patch) | Shared pictures and fences, which macOS can't export |
 | minigbm: video buffers | [guest/minigbm](guest/minigbm) | Android's video frames got no buffer |

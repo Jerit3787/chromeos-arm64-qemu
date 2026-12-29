@@ -209,3 +209,27 @@ As root in ChromeOS, `android-sh -c 'logcat -d -v time'` and `getprop` work; `am
 
 For those, use `adb`. Turn on ADB debugging in Android's developer options (Android settings > System), run `adb devices` in ChromeOS and allow the connection in
 Android. Whoever has that key controls Android, so turn it off again afterwards.
+
+## Android waited for QEMU
+
+**Cause 1:** a processor of the VM took QEMU's big lock each time it left the VM. The main thread holds that lock while it works on graphics, 25–48% of the time.
+With a game running, the processors spent 21–30% of their time waiting for it. Most of the exits, 27,000 a second, are accesses to `CNTHCTL_EL2`: KVM in ChromeOS makes them each time it switches to Android.
+
+**Fix:** these exits, and notifying virtio devices, no longer take the lock (`qemu-11.2.0-hvf-exits-without-bql.patch`).
+
+**Cause 2:** Android's pictures reach ChromeOS through the VM's memory. For each one ANGLE made a new Metal buffer, and filling fresh memory took longer than the copying itself.
+
+**Fix:** virglrenderer copies the picture into a buffer that it keeps, and the GPU does the rest (`virglrenderer-upload-buffer.patch`).
+
+| | Before | After |
+|---|---|---|
+| Processors waiting for the lock | 21–30% | 1–4% |
+| Processor time for a 2560x1600 picture (`tests/virtio-gpu/upload-pieces.sh -speed`) | 6 ms | 2.4 ms |
+| QEMU's main thread busy, same game | 44–48% | 21–24% |
+
+The game went from 33–38 to 47–48 pictures a second. Part of that may be the game settling after its start: one short sample just before the second fix also had 49.
+
+## IPv6 connections hung
+
+QEMU's network offered the VM IPv6 although the Mac's own connection had none, so an IPv6 connection hung until its timeout instead of failing at once. `start-rauru.sh` turns it off
+with `ipv6=off`. Remove that if your network has IPv6 and you need it.
