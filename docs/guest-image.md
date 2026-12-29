@@ -30,6 +30,7 @@ anything goes wrong. `tools/guest_update.py IMAGE PACK --list` shows what would 
 | `guest/ucm/*` | `/usr/share/alsa/ucm/` | Sound; the default timing left gaps |
 | `guest/android-kernel/patch.py` | changes `/opt/google/vms/android/vmlinux` | Android maps memory faster |
 | `guest/android-memory/arcvm_dev.conf` | `/usr/local/vms/etc/arcvm_dev.conf` | 3.5 GB for Android, no balloon, no text console |
+| `guest/linux/linux-launch.c`, `zz-linux-launch.conf`, `zz-linux-addon.conf` | `/usr/sbin/linux-launch`, `/etc/init/` | A Linux app can be the first to start Linux |
 | `guest/android-memory/baguette_dev.conf` | `/usr/local/vms/etc/baguette_dev.conf` | 2 GB for the Linux environment, no balloon |
 | `guest/android-memory/vm-reserve-memory`, `zz-reserve-memory.conf` | `/usr/sbin/`, `/etc/init/` | Reserves the memory of both in large pages and locks it |
 | `guest/android-memory/zz-compaction.conf` | `/etc/init/` | Stops the kernel from moving Android's memory around |

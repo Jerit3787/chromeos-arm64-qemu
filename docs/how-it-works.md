@@ -135,6 +135,14 @@ A game in Android runs as before with Linux open next to it: 50–53 updates per
 With the memory full of cache, the old helper reserved 64 of 256 MB. The new one got everything in 15 of 16 runs
 (`tests/android-memory/reserve-two.c`), before the change for 8 GB.
 
+## The first Linux app after a restart didn't open
+
+Its icon stayed busy forever. Chrome 158 has two bugs when an app from the launcher, not the Terminal, is the first to start Linux:
+
+- **The wrong add-on.** It loads `termina-dlc`, but Linux needs `termina-tools-dlc` and doesn't start. `guest/linux/zz-linux-addon.conf` loads that one when ChromeOS starts.
+- **Too early.** It asks for the app as soon as the VM runs, 5 to 9 s before Linux can open one, gets "Requested container does not exist", and doesn't ask again.
+  `guest/linux/linux-launch.c` watches for this answer and sends the same request again when Linux reports that it's ready (`tests/linux/lost-launch.c`).
+
 ## Android was slow at mapping memory
 
 **Cause:** Android's kernel maps files 16 pages at a time. For every page it asks the processor whether it marks used pages by itself, by reading

@@ -29,3 +29,14 @@ DBusMessage *dbus_message_new_method_return(DBusMessage *); DBusMessage *dbus_me
 dbus_bool_t dbus_message_is_method_call(DBusMessage *, const char *, const char *);
 dbus_bool_t dbus_message_append_args(DBusMessage *, int, ...); dbus_bool_t dbus_message_get_args(DBusMessage *, DBusError *, int, ...);
 void dbus_message_unref(DBusMessage *);
+#define DBUS_TYPE_ARRAY 'a'
+#define DBUS_TYPE_BYTE 'y'
+#define DBUS_TYPE_STRING 's'
+#define DBUS_MESSAGE_TYPE_METHOD_CALL 1
+#define DBUS_MESSAGE_TYPE_METHOD_RETURN 2
+DBusMessage *dbus_connection_pop_message(DBusConnection *); const char *dbus_bus_get_unique_name(DBusConnection *);
+DBusMessage *dbus_message_new_signal(const char *, const char *, const char *);
+dbus_bool_t dbus_message_is_signal(DBusMessage *, const char *, const char *);
+int dbus_message_get_type(DBusMessage *); const char *dbus_message_get_sender(DBusMessage *); const char *dbus_message_get_destination(DBusMessage *);
+uint32_t dbus_message_get_serial(DBusMessage *); uint32_t dbus_message_get_reply_serial(DBusMessage *);
+DBusMessage *dbus_message_ref(DBusMessage *);

@@ -1,4 +1,4 @@
-{"version": "2026.12.29-9",
+{"version": "2026.12.29-10",
  "files": [
   {"from": "bin/libvda.so", "to": "/usr/lib64/libvda.so", "mode": "755", "label": "cros_system_file"},
   {"from": "bin/libminigbm.so", "to": "/usr/lib64/libminigbm.so.1.0.0", "mode": "755", "label": "cros_system_file"},
@@ -14,6 +14,8 @@
   {"from": "init/zz-fixclock.conf", "to": "/etc/init/zz-fixclock.conf", "mode": "644", "label": "cros_conf_file"},
   {"from": "reset/zz-vm-defaults.conf", "to": "/etc/init/zz-vm-defaults.conf", "mode": "644", "label": "cros_conf_file"},
   {"from": "linux/zz-linux-addon.conf", "to": "/etc/init/zz-linux-addon.conf", "mode": "644", "label": "cros_conf_file"},
+  {"from": "bin/linux-launch", "to": "/usr/sbin/linux-launch", "mode": "755", "label": "cros_spaced_exec"},
+  {"from": "linux/zz-linux-launch.conf", "to": "/etc/init/zz-linux-launch.conf", "mode": "644", "label": "cros_conf_file"},
   {"from": "android-memory/arcvm_dev.conf", "to": "/usr/share/vm-defaults/arcvm_dev.conf", "mode": "644", "label": "cros_system_file"},
   {"from": "android-memory/baguette_dev.conf", "to": "/usr/share/vm-defaults/baguette_dev.conf", "mode": "644", "label": "cros_system_file"},
   {"from": "ucm/VirtIO SoundCard/HiFi.conf", "to": "/usr/share/alsa/ucm/VirtIO SoundCard/HiFi.conf", "mode": "644", "label": "cros_usr_dirs"},

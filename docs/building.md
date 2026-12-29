@@ -100,6 +100,7 @@ These were built in an Ubuntu 24.04 arm64 chroot.
 ```bash
 make -C guest/mac-video libvda.so mac-videod LIBDBUS=/path/to/libdbus-1.so.3
 make -C guest/android-memory
+make -C guest/linux LIBDBUS=/path/to/libdbus-1.so.3
 ```
 
 The Venus driver, from Mesa 25.2.8 with `mesa-25.2.8-venus-moltenvk.patch`:
@@ -130,7 +131,7 @@ such as `work/guest-bin`:
 
 | In `work/guest-bin` | From |
 |---|---|
-| `libvda.so`, `mac-videod`, `vm-reserve-memory`, `libvulkan_virtio.so` | "Guest programs" above; strip the Venus driver |
+| `libvda.so`, `mac-videod`, `vm-reserve-memory`, `linux-launch`, `libvulkan_virtio.so` | "Guest programs" above; strip the Venus driver |
 | `modules/` | The kernel's `lib/modules/6.6.147-thp`, after `depmod` as described above |
 | `wrappers/virgl_render_server`, `wrappers/arc-prepare-host-generated-dir` | `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o OUT main.go` in the folders in `guest/wrappers` |
 | `libminigbm.so`, and in `mesa/` `libEGL.so.1.4.0`, `libGLESv2.so.2.1.0`, `libglapi.so.0.0.0`, `virtio_gpu_dri.so` | `tools/collect_libs.py`, see below |
